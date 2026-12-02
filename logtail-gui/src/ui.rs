@@ -1496,17 +1496,17 @@ impl LogTailApp {
                     }
                     let mut spark = self.prefs.show_sparkline;
                     if ui
-                        .checkbox(&mut spark, "日志量时间轴")
-                        .on_hover_text("日志区上方的按秒密度条；点击/拖动可定位到对应时间")
+                        .checkbox(&mut spark, "顶部时间轴（日志量密度）")
+                        .on_hover_text("日志区上方的密度条（桶宽随时间跨度自适应）；点击/拖动可定位到对应时间")
                         .changed()
                     {
                         self.prefs.show_sparkline = spark;
                         self.prefs_dirty = true;
                     }
-                    // [v0.12.0] 总览标尺（Overview Ruler）：右侧窄条级别标记 + 比例跳转
+                    // [v0.12.0] 右侧总览标尺（Overview Ruler）：窄条级别标记 + 比例跳转
                     let mut ruler = self.prefs.show_ruler;
                     if ui
-                        .checkbox(&mut ruler, "总览标尺（错误/警告标记）")
+                        .checkbox(&mut ruler, "右侧标尺（错误/警告标记）")
                         .on_hover_text(
                             "日志区右侧细条：红=ERROR、黄=WARN 的整卷分布（同 VS Code minimap 滚轴）；\n\
                              点击/拖动按比例跳转，点在标记处直接选中该行",
@@ -1941,13 +1941,15 @@ impl LogTailApp {
         });
     }
 
-    /// [v0.2.0] 日志量时间轴细条（每秒一桶密度矩形，末端=最新；同 TUI sparkline）；
+    /// [v0.2.0] 日志量时间轴细条（密度矩形，末端=最新；同 TUI sparkline）；
     /// [v0.2.4] 定位滑块：点击/拖动按 x→时间→视图行跳转（显式导航，自动暂停跟随），
     /// 悬停画光标竖线并提示对应时间。桶与 core::sparkline 同构：桶 i 覆盖
-    /// 「距末端 [width-1-i, width-i) 秒」。
+    /// 「距末端 [width-1-i, width-i) × bucket_secs 秒」。
     /// [v0.12.0] 分级着色：桶内按构成占比堆叠——错误红（ERR_FG）在顶、警告黄
     /// （WARN_FG）居中、其余青蓝（SPARK_FG）在底；单行错/警至少 1.5px 可见，
     /// 悬停提示带本时间点的行数与错/警分布。
+    /// [v0.12.0] 桶宽自适应：refresh_spark 按缓冲时间跨度选 bucket_secs——
+    /// 翻历史窗口（更早）时整段历史落进时间轴，流式跟随仍 1s/桶。
     fn spark_bar(&mut self, ui: &mut egui::Ui) {
         if !self.prefs.show_sparkline {
             return;
@@ -1959,6 +1961,8 @@ impl LogTailApp {
             let w = ui.available_width();
             let buckets = ((w / 6.0).floor() as usize).max(10);
             self.tabs[ti].refresh_spark(buckets);
+            // [v0.12.0] 桶宽自适应（翻历史窗口时每桶>1s），x→秒换算与提示都用它
+            let bss = self.tabs[ti].spark_bucket_secs;
             let spark = self.tabs[ti].spark.clone();
             let errs = self.tabs[ti].spark_err.clone();
             let warns = self.tabs[ti].spark_warn.clone();
@@ -2036,11 +2040,19 @@ impl LogTailApp {
             }
             let Some(p) = pos_in else { return };
             let frac = ((p.x - r.left()) / w).clamp(0.0, 0.999_9);
-            let secs_from_end = ((1.0 - frac) * buckets as f32).floor() as i64;
+            let secs_from_end = (((1.0 - frac) * buckets as f32) * bss as f32).floor() as i64;
             let ts = self.tabs[ti].spark_end.map(|end| {
                 let ts = end - chrono::Duration::seconds(secs_from_end);
                 (ts, ts.format("%m-%d %H:%M:%S").to_string())
             });
+            // [v0.12.0] 桶宽 >1s 时在提示里说明每格跨度（自适应口径可感知）
+            let per_bucket = if bss >= 3600 {
+                format!("{}h", bss / 3600)
+            } else if bss >= 60 {
+                format!("{}m", bss / 60)
+            } else {
+                format!("{bss}s")
+            };
             // [v0.12.0] 悬停桶的构成：行数 + 其中错误/警告
             let bucket_i = ((p.x - r.left()) / bw).floor() as usize;
             let comp = spark
@@ -2062,7 +2074,12 @@ impl LogTailApp {
             resp.on_hover_text(match ts {
                 Some((_, label)) if locating => format!("定位到 {label}（拖动可连续扫动）"),
                 Some((_, label)) => {
-                    format!("日志量/秒（末端=最新）· 此处 {label}{comp}；点击/拖动定位")
+                    let head = if bss > 1 {
+                        format!("日志量（每格≈{per_bucket}，末端=最新）")
+                    } else {
+                        "日志量/秒（末端=最新）".to_string()
+                    };
+                    format!("{head} · 此处 {label}{comp}；点击/拖动定位")
                 }
                 None => "日志量/秒（末端=最新）".into(),
             });

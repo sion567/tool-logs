@@ -153,6 +153,10 @@ pub struct Tab {
     /// [v0.2.4] spark 末端时间（最新带时间戳行）——时间轴滑块定位的时间基准，
     /// 与 spark 同批构建（refresh_spark 内算好），二者恒一致
     pub spark_end: Option<DateTime<Utc>>,
+    /// [v0.12.0] spark 桶宽秒数（自适应）：缓冲时间跨度 > width 秒（翻历史窗口）
+    /// 时放大桶宽让整段历史落进时间轴；流式跟随常态（跨度小）恒 1s/桶。
+    /// 定位滑块 x→秒 的换算基准，与 spark 同批产出恒一致
+    pub spark_bucket_secs: i64,
 
     /// [v0.2.0] 横向滚动像素偏移（←→ 长行平移，Home 复位）
     pub h_scroll_x: f32,
@@ -265,6 +269,7 @@ impl Tab {
             spark_width: 0,
             spark_built_at: usize::MAX,
             spark_end: None,
+            spark_bucket_secs: 1,
             h_scroll_x: 0.0,
             marks: Vec::new(),
             marks_epoch: u64::MAX, // 首次 level_marks 必建
@@ -689,17 +694,41 @@ impl Tab {
     /// [v0.2.0] sparkline 按需刷新（宽度变化或数据变化后重算；core::sparkline 分桶）；
     /// [v0.2.4] 顺带记录 spark_end（最新带时间戳行）——时间轴滑块定位的时间基准，
     /// 与 spark 同批产出恒一致；
-    /// [v0.12.0] 分级桶（spark_err/spark_warn）与总数同批同宽产出，恒一致。
+    /// [v0.12.0] 分级桶（spark_err/spark_warn）与总数同批同宽产出，恒一致；
+    /// [v0.12.0] 桶宽自适应：按缓冲实际时间跨度选 bucket_secs（每桶秒数），
+    /// 让整段历史落进 width 个桶——修复「按更早拉回的历史窗口在时间轴上不可见」
+    /// （旧口径固定 1s/桶，只覆盖最新行往前 ~width 秒，更早的行全部丢弃）。
+    /// 跨度 < width 秒（流式跟随常态）仍 1s/桶，突发分辨率不降。
+    /// ceil((span+1)/width) 保证最旧行恰好落进桶 0（整除边界不溢出丢弃）。
     pub fn refresh_spark(&mut self, width: usize) {
         if width == 0 {
             return;
         }
         if width != self.spark_width || self.total_pushed != self.spark_built_at {
-            let lv = sparkline_levels(&self.buffer, width, 1);
+            let (mut min_ts, mut max_ts) = (None, None);
+            for l in self.buffer.iter() {
+                if let Some(ts) = l.timestamp {
+                    min_ts = Some(match min_ts {
+                        Some(m) if m <= ts => m,
+                        _ => ts,
+                    });
+                    max_ts = Some(match max_ts {
+                        Some(m) if m >= ts => m,
+                        _ => ts,
+                    });
+                }
+            }
+            let span = match (min_ts, max_ts) {
+                (Some(a), Some(b)) => (b - a).num_seconds(),
+                _ => 0,
+            };
+            let bucket_secs = ((span + width as i64) / width as i64).max(1);
+            let lv = sparkline_levels(&self.buffer, width, bucket_secs);
             self.spark = lv.iter().map(|b| b.total).collect();
             self.spark_err = lv.iter().map(|b| b.err).collect();
             self.spark_warn = lv.iter().map(|b| b.warn).collect();
-            self.spark_end = self.buffer.iter().filter_map(|l| l.timestamp).max();
+            self.spark_end = max_ts;
+            self.spark_bucket_secs = bucket_secs;
             self.spark_width = width;
             self.spark_built_at = self.total_pushed;
         }
@@ -1458,6 +1487,35 @@ mod tests {
         t.refresh_spark(4);
         assert_eq!(t.spark_err.len(), 4);
         assert_eq!(t.spark_warn.len(), 4);
+    }
+
+    /// [v0.12.0] 桶宽自适应：历史大跨度整段落进桶里（按更早翻旧账可见），
+    /// 流式短跨度仍 1s/桶
+    #[test]
+    fn spark_自适应桶宽_历史跨度整段可见() {
+        let mut t = tab();
+        // 5 行跨 400 秒（每 100 秒一行），宽 20 桶 → 1s/桶时只能看到末 20 秒
+        t.ingest(vec![
+            "2026-11-07 10:00:00 INFO a".into(),
+            "2026-11-07 10:01:40 INFO b".into(),
+            "2026-11-07 10:03:20 INFO c".into(),
+            "2026-11-07 10:05:00 ERROR d".into(),
+            "2026-11-07 10:06:40 INFO e".into(),
+        ]);
+        t.refresh_spark(20);
+        assert!(t.spark_bucket_secs > 1, "跨度 400s > 20 桶 → 桶宽自适应放大");
+        assert_eq!(t.spark.iter().sum::<u64>(), 5, "整段历史都落进桶里");
+        assert!(t.spark[0] >= 1, "最旧行落在桶 0");
+        assert_eq!(t.spark_err.iter().sum::<u64>(), 1, "分级桶随自适应桶宽同步");
+        // 短跨度（流式跟随常态）→ 恒 1s/桶
+        let mut t2 = tab();
+        t2.ingest(vec![
+            "2026-11-07 10:00:00 INFO a".into(),
+            "2026-11-07 10:00:02 INFO b".into(),
+        ]);
+        t2.refresh_spark(50);
+        assert_eq!(t2.spark_bucket_secs, 1);
+        assert_eq!(t2.spark.iter().sum::<u64>(), 2);
     }
 
     /// [v0.12.0] Overview Ruler 标记：视图内级别 ≥ Warn 的 display 下标；
