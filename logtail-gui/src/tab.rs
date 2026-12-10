@@ -3,6 +3,7 @@
 //! 数据链路与 TUI 的 drain_session 同语义：泵整批给 `ingest` → `parse_line` → `LogBuffer.push`，
 //! 视图按「总数 / 过滤 / 级别」三者任一变化才重建（对齐 TUI 的 last_rebuild 机制）。
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -120,6 +121,9 @@ pub struct Tab {
     pub selected: Option<u64>,
     /// Shift+单击的区间终点（与 selected 组成 anchor..focus；None = 单行选中）
     pub sel_focus: Option<u64>,
+    /// [v0.11.0] Ctrl+单击的离散选中行（与区间并集生效）：多选复制/高亮用；
+    /// 单击重锚 / ↑↓ 移动 / 过滤视图变化时清空
+    pub sel_extra: BTreeSet<u64>,
     pub total_pushed: usize,
     pub view: Vec<u64>,
     /// [v0.11.0] 命中行数（不含上下文）：ctx=0 时 = view.len()，ctx>0 时全量重建时
@@ -164,6 +168,12 @@ pub struct Tab {
     /// 级别 ≥ Warn 的行，随 view_epoch 变化重建（level_marks）
     pub marks: Vec<(usize, bool)>,
     marks_epoch: u64,
+    /// [v0.12.0] 内容缩略缓存（标尺 minimap 模式）：(display 下标, 行长占屏比
+    /// 0..=255)——Sublime 心智的每行短横。随 view_epoch 或屏幕宽度基准重建
+    pub minimap: Vec<(usize, u8)>,
+    minimap_epoch: u64,
+    /// [v0.12.0] minimap 缓存的归一基准（一屏字符数）——窗口宽度/字号变化即重建
+    minimap_ref: usize,
     /// [v0.12.0] 视图代次：display 内容变化（全量重建/增量追加）时 +1，
     /// 标记等派生缓存据此失效
     view_epoch: u64,
@@ -179,6 +189,9 @@ pub struct Tab {
     /// [v0.12.0] Overview Ruler 的绝对滚动偏移请求：点击/拖动标尺按比例换算
     /// 成像素偏移，渲染层下一帧作为 force_offset 应用后清（同 jump_to_end 落点机制）
     pub scroll_to_offset: Option<f32>,
+    /// [v0.12.0] 标尺视口窗滑块拖拽中（按下点在窗内 → 相对拖动模式；松开/另起
+    /// 在窗外 → 比例跳转模式）。渲染层维护，纯 UI 状态
+    pub ruler_thumb_drag: bool,
     /// [v0.1.7] 上一帧滚动偏移（scroll_to_line 的可见性判断基准）
     pub last_scroll_offset: f32,
 
@@ -251,6 +264,7 @@ impl Tab {
             last_inner_h: 0.0,
             selected: None,
             sel_focus: None,
+            sel_extra: BTreeSet::new(),
             total_pushed: 0,
             view: Vec::new(),
             hit_count: 0,
@@ -273,11 +287,15 @@ impl Tab {
             h_scroll_x: 0.0,
             marks: Vec::new(),
             marks_epoch: u64::MAX, // 首次 level_marks 必建
+            minimap: Vec::new(),
+            minimap_epoch: u64::MAX,
+            minimap_ref: 0,
             view_epoch: 0,
             last_log_width: 0.0,
             detail_line: None,
             scroll_to_line: None,
             scroll_to_offset: None,
+            ruler_thumb_drag: false,
             last_scroll_offset: 0.0,
             pending_top_rows: 0,
             file_size: 0,
@@ -389,6 +407,7 @@ impl Tab {
         };
         self.selected = Some(target);
         self.sel_focus = None;
+        self.sel_extra.clear();
         self.detail_line = Some(target);
         self.scroll_to_line = Some(target);
         self.follow = false; // 跳转即暂停跟随（与 ↑↓ 移动选中同语义）
@@ -422,30 +441,78 @@ impl Tab {
         })
     }
 
-    /// 选中行数（右键菜单标签用；上限于缓冲容量——窗口外的已淘汰行不存在）
-    pub fn range_count(&self) -> Option<usize> {
-        let (lo, hi) = self.selected_range()?;
-        Some((hi - lo) as usize)
-            .map(|n| n.saturating_add(1))
-            .map(|n| n.min(self.max_lines))
+    /// [v0.11.0] 选中行号集合（升序去重，仅含仍在缓冲窗口的行）：
+    /// 区间 ∪ Ctrl+单击的离散行。复制、计数共用。
+    fn selected_nos(&self) -> Vec<u64> {
+        let mut nos: Vec<u64> = Vec::new();
+        let mut taken = 0usize;
+        if let Some((lo, hi)) = self.selected_range() {
+            let mut n = lo;
+            while n <= hi && taken < self.max_lines {
+                if self.buffer.by_line_no(n).is_some() {
+                    nos.push(n);
+                    taken += 1;
+                }
+                n = n.saturating_add(1);
+            }
+        }
+        nos.extend(
+            self.sel_extra
+                .iter()
+                .copied()
+                .filter(|&no| self.buffer.by_line_no(no).is_some()),
+        );
+        nos.sort_unstable();
+        nos.dedup();
+        nos
     }
 
-    /// 复制文本：选中区间内仍在缓冲窗口的行按顺序 `\n` 拼接；无选中/全淘汰 → None。
+    /// [v0.11.0] 行是否在有效选中内（区间或 Ctrl+单击离散行）——渲染高亮用，O(1)。
+    pub fn is_selected_line(&self, no: u64) -> bool {
+        if self.sel_extra.contains(&no) {
+            return true;
+        }
+        match self.selected_range() {
+            Some((lo, hi)) => (lo..=hi).contains(&no),
+            None => false,
+        }
+    }
+
+    /// [v0.11.0] Ctrl+单击切换离散选中：已离散选中的行再点 = 取消；区间内的行
+    /// 为并集语义不可单独移除（重新单击重锚即可）；无锚点时也可独立多选。
+    pub fn toggle_extra(&mut self, no: u64) {
+        if self.sel_extra.remove(&no) {
+            return;
+        }
+        if let Some((lo, hi)) = self.selected_range()
+            && (lo..=hi).contains(&no)
+        {
+            return;
+        }
+        self.sel_extra.insert(no);
+    }
+
+    /// 选中行数（区间 + 离散行，仅计仍在缓冲窗口的行）；无选中 None。
+    /// 右键菜单标签与 Ctrl+C 状态用。
+    pub fn selection_count(&self) -> Option<usize> {
+        if self.selected.is_none() && self.sel_extra.is_empty() {
+            return None;
+        }
+        Some(self.selected_nos().len())
+    }
+
+    /// 复制文本：有效选中（区间 ∪ Ctrl+单击离散行）内仍在缓冲窗口的行按
+    /// line_no 升序 `\n` 拼接；无选中/全淘汰 → None。
     /// Ctrl+C 与右键「复制选中 N 行」共用。
     pub fn copy_text(&self) -> Option<String> {
-        let (lo, hi) = self.selected_range()?;
         let mut out = String::new();
-        let mut n = lo;
-        let mut taken = 0usize;
-        while n <= hi && taken < self.max_lines {
-            if let Some(l) = self.buffer.by_line_no(n) {
+        for no in self.selected_nos() {
+            if let Some(l) = self.buffer.by_line_no(no) {
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 out.push_str(&l.raw);
-                taken += 1;
             }
-            n = n.saturating_add(1);
         }
         Some(out).filter(|s| !s.is_empty())
     }
@@ -471,10 +538,11 @@ impl Tab {
         Some(out).filter(|s| !s.is_empty())
     }
 
-    /// 清选择（过滤/视图变化时调用）
+    /// 清选择（过滤/视图变化时调用；一并清 Ctrl+单击的离散选中）
     pub fn clear_selection(&mut self) {
         self.selected = None;
         self.sel_focus = None;
+        self.sel_extra.clear();
     }
 
     /// [v0.1.7] 在视图内移动选中行（↑↓ 键，**详情条打开时调用**）：选中、区间、
@@ -494,6 +562,7 @@ impl Tab {
         let no = self.view[next];
         self.selected = Some(no);
         self.sel_focus = None;
+        self.sel_extra.clear();
         self.detail_line = Some(no); // 详情跟随（详情关闭时此值下帧由渲染条件忽略）
         self.scroll_to_line = Some(no);
         Some(no)
@@ -734,6 +803,14 @@ impl Tab {
         }
     }
 
+    /// [v0.12.0] 字符数快速计数：字节数 − UTF-8 续字节(10xxxxxx)数。与
+    /// `chars().count()` 恒等（&str 保证合法 UTF-8），但纯字节分支编译器可
+    /// 向量化，长文本扫描快 5~10 倍——minimap 重建扫全部行文本时这是大头
+    fn char_count(s: &str) -> usize {
+        let bytes = s.as_bytes();
+        bytes.len() - bytes.iter().filter(|&&b| (b & 0xC0) == 0x80).count()
+    }
+
     /// [v0.12.0] Overview Ruler 标记：视图（display 折叠后）内级别 ≥ Warn 的行。
     /// 返回 (display 下标, 是否 ERROR)。随视图重建缓存（view_epoch 变化才重扫
     /// 一次 display，稳态帧零开销）。
@@ -755,6 +832,70 @@ impl Tab {
             self.marks_epoch = self.view_epoch;
         }
         &self.marks
+    }
+
+    /// [v0.12.0] 标尺内容缩略（Sublime minimap 心智）：视图内每行 → (display 下标,
+    /// 行长占比 0..=255)。归一基准 = 视图行长 **P90 分位**（下限 40，上限 4 屏）：
+    /// - 按最长行归一：一条几千字符的 JSON 把普通行全压成最短条 → 一片灰；
+    /// - 按一屏归一：典型日志行长（150~300 字）普遍超屏 → 条条顶满 → 也是一片灰；
+    /// - P90 对尾部离群值鲁棒，普通行之间长度差异充分展开（Sublime 的观感即此）。
+    ///
+    /// [v0.12.0] 性能口径（5 万行上限档，流式时每帧重建一次）：
+    /// - P90 走 **256 桶直方图**（O(n) 数数 + O(256) 扫描，替代 collect+sort
+    ///   的 O(n log n)，5 万行省 ~1-2ms/帧）；精度损失 ≤ 一桶（≈ 2~3 字符），
+    ///   而条宽本就量化到 0..=255——输入精度高于输出，不可见。取值语义与
+    ///   精确排序一致（第 floor(0.9·(n-1)) 小项，1-based）。
+    /// - 字符计数走 `char_count`（续字节计数，可向量化），`chars().count()`
+    ///   要逐字符解码 UTF-8，扫全文本是重建的大头（10MB 级）。
+    ///
+    /// `chars_screen` 仅作上限参考（4 屏封顶）。视图重建或屏幕宽/字号变化重算，
+    /// 稳态帧零开销。
+    pub fn minimap_bars(&mut self, chars_screen: usize) -> &[(usize, u8)] {
+        let cs = chars_screen.max(1);
+        if self.minimap_epoch != self.view_epoch || self.minimap_ref != cs {
+            let cap = (4 * cs).max(40) as u64;
+            let mut hist = [0u32; 256];
+            let mut n_rows = 0u32;
+            for l in self
+                .display
+                .iter()
+                .filter_map(|&(no, _)| self.buffer.by_line_no(no))
+            {
+                let b = ((Self::char_count(&l.raw) as u64 * 255) / cap).min(255) as usize;
+                hist[b] += 1;
+                n_rows += 1;
+            }
+            let ref_len = if n_rows == 0 {
+                40.0
+            } else {
+                let target = ((0.90 * (n_rows - 1) as f32) as u32) + 1; // 1-based 序号
+                let mut acc = 0u32;
+                let mut bucket = 255usize;
+                for (i, &h) in hist.iter().enumerate() {
+                    acc += h;
+                    if acc >= target {
+                        bucket = i;
+                        break;
+                    }
+                }
+                (bucket as u64 * cap / 255).clamp(40, cap) as f32
+            };
+            self.minimap = self
+                .display
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(no, _))| {
+                    self.buffer.by_line_no(no).map(|l| {
+                        let frac =
+                            (Self::char_count(&l.raw) as f32 / ref_len).clamp(0.0, 1.0);
+                        (i, (frac * 255.0) as u8)
+                    })
+                })
+                .collect();
+            self.minimap_epoch = self.view_epoch;
+            self.minimap_ref = cs;
+        }
+        &self.minimap
     }
 
     /// [v0.2.4] 手动跟随开关（工具栏勾选/「末尾」按钮/时间轴定位）：取消时记
@@ -1247,11 +1388,11 @@ mod tests {
         // 单行
         t.selected = Some(1);
         assert_eq!(t.copy_text().as_deref(), Some("b"));
-        assert_eq!(t.range_count(), Some(1));
+        assert_eq!(t.selection_count(), Some(1));
         // 区间：anchor=1 Shift 到 3（反方向也归一化）
         t.sel_focus = Some(3);
         assert_eq!(t.selected_range(), Some((1, 3)));
-        assert_eq!(t.range_count(), Some(3));
+        assert_eq!(t.selection_count(), Some(3));
         assert_eq!(t.copy_text().as_deref(), Some("b\nc\nd"));
         // 反向：anchor=3 focus=1
         t.selected = Some(3);
@@ -1264,10 +1405,59 @@ mod tests {
         small.selected = Some(0);
         small.sel_focus = Some(3);
         assert_eq!(small.copy_text().as_deref(), Some("c\nd"), "淘汰行跳过");
-        assert_eq!(small.range_count(), Some(2), "计数上限于容量");
+        assert_eq!(small.selection_count(), Some(2), "只计缓冲窗口内的行");
         // 清选择
         t.clear_selection();
         assert!(t.copy_text().is_none());
+    }
+
+    #[test]
+    fn 离散多选_Ctrl单击并集复制() {
+        let mut t = tab();
+        t.ingest(vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]);
+        // 无锚点直接 Ctrl+单击两行（不设 selected）
+        t.toggle_extra(1);
+        t.toggle_extra(3);
+        assert!(t.selected.is_none());
+        assert_eq!(t.selection_count(), Some(2));
+        assert_eq!(t.copy_text().as_deref(), Some("b\nd"), "离散行升序拼接");
+        assert!(t.is_selected_line(1));
+        assert!(!t.is_selected_line(2));
+        // 再点同一行 = 取消
+        t.toggle_extra(1);
+        assert_eq!(t.copy_text().as_deref(), Some("d"));
+        t.clear_selection(); // 清残留离散行，进入区间场景
+        // 与区间并集：anchor=0 Shift 到 1，再加离散行 4
+        t.selected = Some(0);
+        t.sel_focus = Some(1);
+        t.toggle_extra(4);
+        assert_eq!(t.selection_count(), Some(3));
+        assert_eq!(t.copy_text().as_deref(), Some("a\nb\ne"), "区间∪离散并集");
+        // 区间内的行 Ctrl+单击为 no-op（并集不变）
+        t.toggle_extra(0);
+        assert_eq!(t.selection_count(), Some(3));
+        assert!(t.is_selected_line(0));
+        assert!(t.is_selected_line(1));
+        assert!(t.is_selected_line(4));
+        assert!(!t.is_selected_line(2));
+        // ↑↓ 移动选中重置为单行（清区间与离散集）
+        t.ensure_view(false, false);
+        t.move_selection(1);
+        assert!(t.sel_focus.is_none());
+        assert!(t.sel_extra.is_empty());
+        assert_eq!(t.copy_text().as_deref(), Some("b"));
+        // clear_selection 一并清离散集
+        t.toggle_extra(4);
+        t.clear_selection();
+        assert!(t.sel_extra.is_empty());
+        assert!(t.copy_text().is_none());
+        // 淘汰的离散行跳过（容量 2 只剩 no=2,3）
+        let mut small = Tab::new_local(2, "C:/logs/s.log", 2);
+        small.ingest(vec!["a".into(), "b".into(), "c".into(), "d".into()]);
+        small.toggle_extra(0);
+        small.toggle_extra(3);
+        assert_eq!(small.copy_text().as_deref(), Some("d"), "淘汰行跳过");
+        assert_eq!(small.selection_count(), Some(1));
     }
 
     #[test]
@@ -1541,6 +1731,59 @@ mod tests {
         t.clear();
         t.ensure_view(false, false);
         assert!(t.level_marks().is_empty());
+    }
+
+    /// [v0.12.0] 字符数快速计数与 chars().count() 恒等（ASCII/中文/emoji/混合）
+    #[test]
+    fn char_count_与字符迭代恒等() {
+        for s in [
+            "plain ascii 123",
+            "",
+            "中文日志行，含标点。",
+            "🚀 deploy failed 🎉",
+            "混合 mixed 中英 123 ok",
+        ] {
+            assert_eq!(Tab::char_count(s), s.chars().count(), "行: {s}");
+        }
+    }
+
+    /// [v0.12.0] 标尺内容缩略：条长按行长 / P90 基准（下限 40，上限 4 屏），
+    /// 对超长离群行鲁棒；视图变化后重建
+    #[test]
+    fn minimap_bars_P90归一与重建() {
+        let mut t = tab();
+        t.ingest(vec!["a".into(), "aaaaaaaaaa".into(), "aaa".into()]);
+        t.ensure_view(false, false);
+        // 行长 [1,3,10] → P90 = 3 → 基准钳到下限 40：条长 = 行长/40
+        let bars = t.minimap_bars(20).to_vec();
+        assert_eq!(bars.len(), 3, "每行一条");
+        assert_eq!(bars[0].1, 6, "1/40 ≈ 6/255");
+        assert_eq!(bars[2].1, 19, "3/40 ≈ 19/255");
+        assert_eq!(bars[1].1, 63, "10/40 = 0.25 → 63.75 截断 63");
+        // 离群鲁棒：插一条 10000 字超长行，普通行条长几乎不变（P90 仍小）
+        let mut t2 = tab();
+        t2.ingest(vec![
+            "x".to_string(),
+            "y".repeat(10_000),
+            "z".repeat(3),
+            "w".repeat(3),
+        ]);
+        t2.ensure_view(false, false);
+        let b2 = t2.minimap_bars(20).to_vec();
+        // 行长 [1,3,3,10000] → P90 下标 2 = 3（离群值不抬基准）→ 基准钳下限 40
+        assert_eq!(b2[1].1, 255, "超长离群行封顶满宽");
+        assert_eq!(b2[0].1, 6, "1/40 ≈ 6/255");
+        assert_eq!(b2[2].1, 19, "3/40 ≈ 19/255");
+        // 视图与基准都未变 → 缓存稳定
+        assert_eq!(t.minimap_bars(20), bars.as_slice());
+        // 过滤后随视图重建：剩 10 字行 → P90=10 → 基准 40 → 63
+        t.filter_input = "aaaa".into();
+        t.ensure_view(false, false);
+        assert_eq!(t.minimap_bars(20), &[(0, 63)]);
+        // 清屏 → 空
+        t.clear();
+        t.ensure_view(false, false);
+        assert!(t.minimap_bars(20).is_empty());
     }
 
     #[test]

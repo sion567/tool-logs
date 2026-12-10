@@ -199,6 +199,18 @@ pub enum LastTab {
     Remote { source: String },
 }
 
+/// [v0.12.0] 右侧标尺样式：
+/// - Minimap：内容缩略（Sublime minimap 心智）——每行一条短横，长度 ∝ 行文本
+///   长度（视图内最长行归一），整卷密度/形状一目了然；
+/// - Levels：级别标记——红=ERROR、黄=WARN 的位置点（找错误聚合点）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RulerMode {
+    #[default]
+    Minimap,
+    Levels,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -236,9 +248,13 @@ pub struct Prefs {
     pub split: bool,
     /// [v0.2.0] 顶部日志量时间轴（[v0.12.0] 默认关——查看菜单可开）
     pub show_sparkline: bool,
-    /// [v0.12.0] 总览标尺（日志区右侧窄条：ERROR 红/WARN 黄标记 + 视口窗，
+    /// [v0.12.0] 总览标尺（日志区右侧窄条：内容缩略/级别标记 + 视口窗，
     /// 点击/拖动按比例跳转；同 VS Code minimap 滚轴心智，默认开）
     pub show_ruler: bool,
+    /// [v0.12.0] 标尺样式：内容缩略（Sublime minimap 心智，默认）/ 级别标记
+    pub ruler_mode: RulerMode,
+    /// [v0.12.0] 标尺宽度 px（使用时 clamp 到 30–200；默认 80 对齐 Sublime）
+    pub ruler_width: f32,
     /// [v0.2.0] 上次激活 tab（退出时更新，启动自动恢复）
     pub last_tab: Option<LastTab>,
     pub window: WindowPrefs,
@@ -271,6 +287,8 @@ impl Default for Prefs {
             split: false,
             show_sparkline: false,
             show_ruler: true,
+            ruler_mode: RulerMode::Minimap,
+            ruler_width: 80.0,
             last_tab: None,
             window: WindowPrefs {
                 w: 1280.0,
@@ -364,6 +382,8 @@ mod tests {
             split: true,
             show_sparkline: false,
             show_ruler: false,
+            ruler_mode: RulerMode::Levels,
+            ruler_width: 120.0,
             last_tab: Some(LastTab::Remote {
                 source: "prod-api".into(),
             }),
@@ -390,6 +410,8 @@ mod tests {
         assert!(p2.dedupe, "折叠默认开");
         assert!(!p2.show_sparkline, "顶部时间轴默认关（查看菜单可开）");
         assert!(p2.show_ruler, "右侧标尺默认开");
+        assert_eq!(p2.ruler_mode, RulerMode::Minimap, "标尺默认内容缩略");
+        assert_eq!(p2.ruler_width, 80.0, "标尺默认 80px（Sublime 同款）");
         assert!(!p2.reverse, "倒序默认关（时间正序）");
         assert!(!p2.split, "分屏默认关");
         assert!(p2.last_tab.is_none());

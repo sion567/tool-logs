@@ -19,7 +19,7 @@ use logtail_core::log::filter::LevelFilter;
 use logtail_core::source::{LogSource, ModeVariant, Preset, check_pattern, next_earlier_mode};
 use logtail_core::ssh::StreamEvent;
 
-use crate::prefs::{LastTab, Prefs, SavedFilter};
+use crate::prefs::{LastTab, Prefs, RulerMode, SavedFilter};
 use crate::pump::{Pump, PumpCmd};
 use crate::tab::{SessionState, Tab, TabKind, raw_hits, split_other_idx};
 
@@ -74,8 +74,10 @@ const TAB_CLOSE_W: f32 = 16.0;
 const TAB_H: f32 = 22.0;
 /// [v0.2.4] tab 标题最大宽（超出裁剪，悬停看全名）
 const TAB_MAX_W: f32 = 220.0;
-/// [v0.12.0] 总览标尺窄条宽（日志内容区右侧让位，与 egui 滚动条不重叠）
-const RULER_W: f32 = 10.0;
+/// [v0.12.0] 总览标尺宽度上下限（prefs.ruler_width 使用时钳制；默认 80 在
+/// prefs 的 Default 里）。标尺开启时 egui 原生滚动条隐藏，标尺视口窗即滚动
+/// 滑块——右侧始终只有一条可拖拽的条，VS Code minimap 布局
+const RULER_W_RANGE: std::ops::RangeInclusive<f32> = 30.0..=200.0;
 
 pub struct LogTailApp {
     pub prefs: Prefs,
@@ -1124,16 +1126,15 @@ impl LogTailApp {
             let Some(ti) = self.active_tab_idx() else {
                 return;
             };
-            let (text, ranged) = {
+            let (text, n) = {
                 let t = &self.tabs[ti];
-                (t.copy_text(), t.sel_focus.is_some())
+                (t.copy_text(), t.selection_count())
             };
             if let Some(text) = text {
                 ctx.copy_text(text);
-                self.status = if ranged {
-                    "已复制选中区间".into()
-                } else {
-                    "已复制该行".into()
+                self.status = match n {
+                    Some(n) if n > 1 => format!("已复制选中 {n} 行"),
+                    _ => "已复制该行".into(),
                 };
             }
         }
@@ -1503,18 +1504,66 @@ impl LogTailApp {
                         self.prefs.show_sparkline = spark;
                         self.prefs_dirty = true;
                     }
-                    // [v0.12.0] 右侧总览标尺（Overview Ruler）：窄条级别标记 + 比例跳转
+                    // [v0.12.0] 右侧总览标尺（Overview Ruler）：窄条总览 + 比例跳转
                     let mut ruler = self.prefs.show_ruler;
                     if ui
-                        .checkbox(&mut ruler, "右侧标尺（错误/警告标记）")
+                        .checkbox(&mut ruler, "右侧标尺（总览缩略）")
                         .on_hover_text(
-                            "日志区右侧细条：红=ERROR、黄=WARN 的整卷分布（同 VS Code minimap 滚轴）；\n\
-                             点击/拖动按比例跳转，点在标记处直接选中该行",
+                            "日志区右侧细条，同 VS Code minimap 滚轴；样式二选一（下方单选）：\n\
+                             内容缩略 = 每行一条长度∝行长的横条（Sublime 风）；\n\
+                             级别标记 = 红=ERROR、黄=WARN 的位置点（点在标记处直接选中该行）",
                         )
                         .changed()
                     {
                         self.prefs.show_ruler = ruler;
                         self.prefs_dirty = true;
+                    }
+                    // [v0.12.0] 标尺样式单选（标尺开启时才有意义）
+                    if self.prefs.show_ruler {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("标尺样式").weak());
+                            let mut mode = self.prefs.ruler_mode;
+                            if ui
+                                .radio(mode == RulerMode::Minimap, "内容缩略")
+                                .on_hover_text(
+                                    "每行一条短横，长度∝该行占屏幕宽度（超屏封顶，Sublime 口径）——\n长堆栈/密文/稀疏段的形状一目了然",
+                                )
+                                .clicked()
+                            {
+                                mode = RulerMode::Minimap;
+                            }
+                            if ui
+                                .radio(mode == RulerMode::Levels, "级别标记")
+                                .on_hover_text("红=ERROR、黄=WARN 的位置点；点击标记处直接选中该行")
+                                .clicked()
+                            {
+                                mode = RulerMode::Levels;
+                            }
+                            if mode != self.prefs.ruler_mode {
+                                self.prefs.ruler_mode = mode;
+                                self.prefs_dirty = true;
+                            }
+                        });
+                        // [v0.12.0] 标尺宽度可调（30–200px，gui.toml 持久化）
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("标尺宽度").weak());
+                            let mut rw = self.prefs.ruler_width;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rw)
+                                        .range(RULER_W_RANGE)
+                                        .speed(1.0)
+                                        .suffix("px"),
+                                )
+                                .on_hover_text(
+                                    "拖动数字或双击输入：标尺条宽 30–200px（默认 80，Sublime 同款）",
+                                )
+                                .changed()
+                            {
+                                self.prefs.ruler_width = rw;
+                                self.prefs_dirty = true;
+                            }
+                        });
                     }
                     // [v0.11.0] 多行堆栈跟随：无时间戳行缩进灰显（归属上方最近时间戳行）
                     let mut sf = self.prefs.stack_follow;
@@ -2254,9 +2303,17 @@ impl LogTailApp {
         let stack_follow = self.prefs.stack_follow; // [v0.11.0] 堆栈跟随（渲染层开关）
         let pal = self.palette(); // [v0.11.0] 面板主题色
         let color_rules = self.color_rules(); // [v0.11.0] 自定义颜色规则（编译缓存）
-        // [v0.12.0] 总览标尺：开时日志内容区右缩一条窄带让位（标尺贴内容区右侧，
-        // egui 滚动条画在内容区右缘内，二者互不重叠）
-        let ruler_w = if self.prefs.show_ruler { RULER_W } else { 0.0 };
+        // [v0.12.0] 总览标尺：开时日志内容区右缩让位，同时隐藏原生滚动条
+        // （标尺视口窗即滑块，右侧单一拖拽条）。宽度走 prefs（查看菜单可调，
+        // 30–200px）；窄窗格（分屏半栏）自适应缩窄：正文保底 ~80px，标尺最少 12px
+        let ruler_w = if self.prefs.show_ruler {
+            self.prefs
+                .ruler_width
+                .clamp(*RULER_W_RANGE.start(), *RULER_W_RANGE.end())
+                .min((size.x - 80.0).max(12.0))
+        } else {
+            0.0
+        };
         // 栏头占用的实际高度从内容高里扣掉，否则窗格内容超出分配盒
         // （首帧定位/跳底/滚动条都会随之错位）
         let head_h = if show_header {
@@ -2281,7 +2338,7 @@ impl LogTailApp {
             0.0
         };
         let content_size = egui::vec2(
-            (size.x - ruler_w).max(120.0),
+            (size.x - ruler_w).max(80.0),
             (size.y - head_h).max(60.0),
         );
         let (row_h, font_size, follow, jump, prev_inner_h) = {
@@ -2341,6 +2398,11 @@ impl LogTailApp {
             .auto_shrink([false, false])
             .id_salt(("logrows", id))
             .stick_to_bottom(follow && !reverse && force_offset.is_none());
+        // [v0.12.0] 标尺开启 → 隐藏原生滚动条：标尺视口窗就是滑块（右侧单一
+        // 拖拽条，VS Code minimap 布局）；标尺关闭时原生滚动条回归
+        if ruler_w > 0.0 {
+            sa = sa.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        }
         if jump {
             sa = sa.vertical_scroll_offset(jump_offset);
         }
@@ -2379,7 +2441,7 @@ impl LogTailApp {
                         // （raw_hits 对 None 恒 true 是"平凡命中"，当底色判据会把
                         // 全部行刷成 HIT_BG——豆沙绿主题下尤其扎眼）
                         let hit = fm.is_some() && raw_hits(&raw, fm.as_ref());
-                        let selected = tab.selected == Some(no);
+                        let selected = tab.is_selected_line(no);
                         let rect = egui::Rect::from_min_size(
                             ui.cursor().left_top(),
                             egui::vec2(ui.available_width(), row_h),
@@ -2438,17 +2500,22 @@ impl LogTailApp {
                         );
 
                         let resp = ui.allocate_rect(rect, Sense::click());
-                        // 单击=选起点；Shift+单击=扩成区间；双击=打开行详情条
+                        // 单击=选起点；Shift+单击=扩成区间；Ctrl+单击=离散多选
+                        // （与区间并集）；双击=打开行详情条
                         if resp.double_clicked() {
                             tab.detail_line = Some(no);
                         }
                         if resp.clicked() {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            if shift && tab.selected.is_some() {
+                            let (shift, ctrl) =
+                                ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+                            if ctrl && !shift {
+                                tab.toggle_extra(no);
+                            } else if shift && tab.selected.is_some() {
                                 tab.sel_focus = Some(no);
                             } else {
                                 tab.selected = Some(no);
                                 tab.sel_focus = None;
+                                tab.sel_extra.clear();
                             }
                         }
                         resp.context_menu(|ui| {
@@ -2460,7 +2527,7 @@ impl LogTailApp {
                                 copy_line = Some(raw.clone());
                                 ui.close();
                             }
-                            let n = tab.range_count().unwrap_or(1);
+                            let n = tab.selection_count().unwrap_or(1);
                             if n > 1 && ui.button(format!("复制选中 {n} 行")).clicked() {
                                 if let Some(text) = tab.copy_text() {
                                     copy_line = Some(text);
@@ -2531,11 +2598,11 @@ impl LogTailApp {
 
         // ---- [v0.12.0] 总览标尺（Overview Ruler）----
         // 内容区右侧窄条（备注方案：ScrollArea 滚动状态 + 内容总高 → rect_filled
-        // 比例映射）：① 半透视口窗（当前可见区间）② ERROR 红/WARN 黄标记
-        // （display 行号等比映射，2px 桶量化 + 同桶取最强级别，几千条错误也只画
-        // ≤ 标尺高/2 个矩形）；点击/拖动按比例跳转（绝对偏移下一帧应用），点击
-        // 落在标记 ±4px 内直接选中该行。倒序模式 display 升序但渲染反转，
-        // 标记/跳转一律先换算视觉行。
+        // 比例映射）：① 半透视口窗（当前可见区间）② 按样式二选一——级别标记
+        // （ERROR 红/WARN 黄，2px 桶量化取最强级别）或内容缩略（Sublime minimap
+        // 心智：每行一条长度∝行长的横条，文档形状/密度一目了然）；点击/拖动按
+        // 比例跳转（绝对偏移下一帧应用），级别模式下点击落在标记 ±4px 内直接
+        // 选中该行。倒序模式 display 升序但渲染反转，标记/跳转一律先换算视觉行。
         if ruler_w > 0.0 && n > 0 {
             let inner = out.inner_rect;
             let ruler = egui::Rect::from_min_max(
@@ -2566,33 +2633,76 @@ impl LogTailApp {
                     Color32::from_rgba_unmultiplied(128, 128, 128, 60),
                 );
             }
-            // ② 级别标记
-            let marks = tab.level_marks().to_vec();
+            // ② 标记/缩略：[v0.12.0] 双样式——Levels=红/黄位置点（同桶取最强级别）；
+            // Minimap=内容缩略（Sublime 心智），桶内取最大长度占比画横条
+            let levels_mode = matches!(self.prefs.ruler_mode, RulerMode::Levels);
+            let marks = if levels_mode {
+                tab.level_marks().to_vec()
+            } else {
+                Vec::new() // 缩略模式无级别标记：nearest 恒 None → 纯比例跳转
+            };
             const MARK_PX: f32 = 2.0;
             let nb = ((ruler_h / MARK_PX).ceil() as usize).max(1);
-            let mut lv = vec![0u8; nb]; // 0 空 / 1 WARN / 2 ERROR
-            for &(di, is_err) in &marks {
-                let vr = if reverse { n - 1 - di } else { di };
-                let b = ((vr as f32 / n_f * nb as f32) as usize).min(nb - 1);
-                let v = if is_err { 2u8 } else { 1u8 };
-                if lv[b] < v {
-                    lv[b] = v;
+            if levels_mode {
+                let mut lv = vec![0u8; nb]; // 0 空 / 1 WARN / 2 ERROR
+                for &(di, is_err) in &marks {
+                    let vr = if reverse { n - 1 - di } else { di };
+                    let b = ((vr as f32 / n_f * nb as f32) as usize).min(nb - 1);
+                    let v = if is_err { 2u8 } else { 1u8 };
+                    if lv[b] < v {
+                        lv[b] = v;
+                    }
+                }
+                for (b, &v) in lv.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(ruler.left() + 1.0, ruler.top() + b as f32 * MARK_PX),
+                            egui::vec2(ruler_w - 2.0, MARK_PX - 0.5),
+                        ),
+                        0.0,
+                        if v == 2 { ERR_FG } else { WARN_FG },
+                    );
+                }
+            } else {
+                // 一屏字符数（等宽字 advance ≈ 0.6×字号）：作 P90 基准的上限参考；
+                // 窗口宽/字号变化 → 基准变 → 缓存自动重建
+                let chars_screen =
+                    (((inner.width() - 12.0) / (font_size * 0.6)).round() as usize).max(20);
+                let bars = tab.minimap_bars(chars_screen).to_vec();
+                // 桶聚合取平均：压缩比大（万行→数百桶）时，偶发长行不再把整桶
+                // 顶满——条长随桶内典型行长走，纹理才显出疏密（取最大会一片满宽）
+                let mut sum = vec![0u32; nb];
+                let mut cnt = vec![0u32; nb];
+                for &(di, frac) in &bars {
+                    let vr = if reverse { n - 1 - di } else { di };
+                    let b = ((vr as f32 / n_f * nb as f32) as usize).min(nb - 1);
+                    sum[b] += frac as u32;
+                    cnt[b] += 1;
+                }
+                let fg = pal.log_fg; // 主题正文色半透明——浅/暗底都成“纸张纹理”
+                for b in 0..nb {
+                    if cnt[b] == 0 {
+                        continue;
+                    }
+                    let f = sum[b] as f32 / cnt[b] as f32 / 255.0;
+                    let w = (1.0 + f * (ruler_w - 3.0)).max(1.0);
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(ruler.left() + 1.0, ruler.top() + b as f32 * MARK_PX),
+                            egui::vec2(w, MARK_PX - 0.5),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 175),
+                    );
                 }
             }
-            for (b, &v) in lv.iter().enumerate() {
-                if v == 0 {
-                    continue;
-                }
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(ruler.left() + 1.0, ruler.top() + b as f32 * MARK_PX),
-                        egui::vec2(ruler_w - 2.0, MARK_PX - 0.5),
-                    ),
-                    0.0,
-                    if v == 2 { ERR_FG } else { WARN_FG },
-                );
-            }
-            // ③ 交互
+            // ③ 交互：滚动条语义（原生滚动条已隐藏，标尺是右侧唯一拖拽条）——
+            // 视口窗 = 滑块（按住相对拖动，像素位移按 内容高/标尺高 放大）；
+            // 窗外点击/拖动 = minimap 跳转（点击处内容居中，拖动连续扫动）；
+            // 级别模式下点击落在标记 ±4px 内直接选中该行（优先级最高）
             let resp = ui.allocate_rect(ruler, Sense::click_and_drag());
             let pos_in = ui
                 .input(|i| i.pointer.interact_pos())
@@ -2616,48 +2726,78 @@ impl LogTailApp {
                 }
                 best.map(|(di, is_err, _)| (di, is_err))
             };
+            // 视口窗矩形（滑块命中区；窗高不足 1px 时兜底 1px 保证可拖）
+            let win = egui::Rect::from_min_max(
+                egui::pos2(ruler.left(), ruler.top() + y0),
+                egui::pos2(ruler.right(), ruler.top() + y1.max(y0 + 1.0)),
+            );
+            if resp.drag_started() {
+                tab.ruler_thumb_drag = pos_in.is_some_and(|p| win.contains(p));
+            }
+            if resp.drag_stopped() {
+                tab.ruler_thumb_drag = false;
+            }
+            let scroll_max = (content_h - inner.height()).max(0.0);
             if (resp.clicked() || resp.dragged())
                 && let Some(p) = pos_in
             {
                 let y = p.y - ruler.top();
-                let near = if resp.clicked() { nearest(y) } else { None };
-                match near {
-                    // 点击在标记 ±4px 内 → 选中该行（scroll_to_line 最小滚动进入视口）
-                    Some((di, is_err)) => {
-                        let no = tab.display[di].0;
-                        tab.selected = Some(no);
-                        tab.sel_focus = None;
-                        tab.scroll_to_line = Some(no);
-                        tab.pending_top_rows = 0;
-                        tab.user_set_follow(false);
-                        self.status = format!(
-                            "标尺定位到第 {} 行（{}，跟随已暂停）",
-                            di + 1,
-                            if is_err { "ERROR" } else { "WARN" }
-                        );
-                    }
-                    // 比例跳转：目标行置于视口偏上 35% 处；拖动期间逐帧更新（连续扫动）
-                    None => {
-                        let target = (vis_row_of_y(y) as f32 * row_h
-                            - inner.height() * 0.35)
-                            .clamp(0.0, (content_h - inner.height()).max(0.0));
-                        tab.scroll_to_offset = Some(target);
-                        tab.user_set_follow(false);
-                    }
+                let near = if resp.clicked() && levels_mode {
+                    nearest(y)
+                } else {
+                    None
+                };
+                if tab.ruler_thumb_drag && resp.dragged() {
+                    // 滑块相对拖动（直接操作语义，同原生滚动条：滑块跟指针走）：
+                    // 指针向下（delta.y>0）→ 滚动偏移增大 → 视口窗同步向下。
+                    // 标尺像素位移 ×（内容总高/标尺高）= 内容位移
+                    let target = (tab.last_scroll_offset
+                        + resp.drag_delta().y * (content_h / ruler_h))
+                        .clamp(0.0, scroll_max);
+                    tab.scroll_to_offset = Some(target);
+                    tab.user_set_follow(false);
+                } else if let Some((di, is_err)) = near {
+                    // 级别标记命中（±4px）→ 选中该行（scroll_to_line 最小滚动进入视口）
+                    let no = tab.display[di].0;
+                    tab.selected = Some(no);
+                    tab.sel_focus = None;
+                    tab.sel_extra.clear();
+                    tab.scroll_to_line = Some(no);
+                    tab.pending_top_rows = 0;
+                    tab.user_set_follow(false);
+                    self.status = format!(
+                        "标尺定位到第 {} 行（{}，跟随已暂停）",
+                        di + 1,
+                        if is_err { "ERROR" } else { "WARN" }
+                    );
+                } else if !win.contains(p) {
+                    // 窗外点击/拖动：点击处内容居中（拖动期间逐帧更新）
+                    let center = y / ruler_h * content_h;
+                    let target = (center - inner.height() * 0.5).clamp(0.0, scroll_max);
+                    tab.scroll_to_offset = Some(target);
+                    tab.user_set_follow(false);
                 }
             }
             if resp.hovered()
                 && let Some(p) = pos_in
             {
                 let y = p.y - ruler.top();
-                let tip = match nearest(y) {
-                    Some((di, is_err)) => format!(
+                let tip = match (levels_mode, nearest(y)) {
+                    (true, Some((di, is_err))) => format!(
                         "第 {} 行 · {}（点击选中该行）",
                         di + 1,
                         if is_err { "ERROR" } else { "WARN" }
                     ),
-                    None => format!(
+                    _ if win.contains(p) => format!(
+                        "约第 {} 行 · 拖动视口窗滚动（或用滚轮）",
+                        vis_row_of_y(y) + 1
+                    ),
+                    (true, None) => format!(
                         "约第 {} 行 · 点击/拖动定位（红=ERROR 黄=WARN）",
+                        vis_row_of_y(y) + 1
+                    ),
+                    _ => format!(
+                        "约第 {} 行 · 点击/拖动定位（内容缩略，长度∝行长）",
                         vis_row_of_y(y) + 1
                     ),
                 };
