@@ -257,6 +257,9 @@ pub struct Prefs {
     pub ruler_width: f32,
     /// [v0.2.0] 上次激活 tab（退出时更新，启动自动恢复）
     pub last_tab: Option<LastTab>,
+    /// [v0.13.0] 上次导出目录（导出对话框默认位置；本地 tab 优先用源文件目录，
+    /// 远程/合并 tab 用这里记忆的）
+    pub last_export_dir: Option<String>,
     pub window: WindowPrefs,
 }
 
@@ -290,6 +293,7 @@ impl Default for Prefs {
             ruler_mode: RulerMode::Minimap,
             ruler_width: 80.0,
             last_tab: None,
+            last_export_dir: None,
             window: WindowPrefs {
                 w: 1280.0,
                 h: 800.0,
@@ -387,6 +391,7 @@ mod tests {
             last_tab: Some(LastTab::Remote {
                 source: "prod-api".into(),
             }),
+            last_export_dir: Some("D:/export".into()),
             window: WindowPrefs {
                 w: 800.0,
                 h: 600.0,
@@ -415,6 +420,7 @@ mod tests {
         assert!(!p2.reverse, "倒序默认关（时间正序）");
         assert!(!p2.split, "分屏默认关");
         assert!(p2.last_tab.is_none());
+        assert_eq!(p2.last_export_dir, None, "上次导出目录默认空");
         // 本地路径 last_tab 往返
         let p3 = Prefs {
             last_tab: Some(LastTab::Local {

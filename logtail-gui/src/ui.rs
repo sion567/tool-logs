@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use logtail_core::config::{Config, SourceConfig};
-use logtail_core::log::{export_session, export_session_view};
+use logtail_core::log::export_raw;
 use logtail_core::log::filter::LevelFilter;
 use logtail_core::source::{LogSource, ModeVariant, Preset, check_pattern, next_earlier_mode};
 use logtail_core::ssh::StreamEvent;
@@ -510,36 +510,56 @@ impl LogTailApp {
         self.status = "已存为收藏过滤按钮（右键 chip 删除；与过滤框 AND 叠加）".into();
     }
 
+    /// [v0.13.0] 导出当前 tab 为 .log（Ctrl+S / 工具栏「导出」/ 文件菜单）：
+    /// 原始行原样落盘（喂 AI / 二次解析都干净），过滤/级别生效时只导视图行
+    /// （所见即所导）。另存对话框预填推荐名 `{源名}-{时间戳}.log`；默认目录
+    /// 本地 tab = 源文件同目录，其余用上次导出目录（gui.toml 记忆）。
     fn export_active(&mut self) {
         let Some(ti) = self.active_tab_idx() else {
             return;
         };
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("选择导出目录")
-            .pick_folder()
-        else {
-            return;
-        };
         // [v0.11.0] 过滤词/收藏链/级别任一生效时导出当前视图（所见即所导）；
-        // 无过滤导出全缓冲
+        // 无过滤导出全缓冲——语义不变，只是不再改写行内容
         let dedupe = self.prefs.dedupe;
-        let (nos, filtered) = {
+        let (nos, filtered, file_name, default_dir) = {
             let t = &mut self.tabs[ti];
             t.ensure_view(dedupe, self.prefs.fold_hits);
             let filtered = t.active_filter().is_some() || t.level != LevelFilter::All;
-            (t.view.clone(), filtered)
+            (
+                t.view.clone(),
+                filtered,
+                t.export_file_name(),
+                t.export_default_dir(),
+            )
+        };
+        let mut dialog = rfd::FileDialog::new().set_title("导出日志").set_file_name(&file_name);
+        // 默认目录优先级：本地源文件目录 > 上次导出目录 > 系统默认
+        if let Some(dir) = default_dir.or_else(|| self.prefs.last_export_dir.clone())
+            && std::path::Path::new(&dir).is_dir()
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog
+            .add_filter("日志文件", &["log"])
+            .add_filter("全部文件", &["*"])
+            .save_file()
+        else {
+            return; // 用户取消
         };
         let t = &self.tabs[ti];
-        let res = if filtered {
-            export_session_view(&t.buffer, &nos, &t.path_for_export(), &dir)
-        } else {
-            export_session(&t.buffer, &t.path_for_export(), &dir)
-        };
-        match res {
-            Ok(p) if filtered => {
-                self.status = format!("已导出过滤结果 {} 行 → {}", nos.len(), p.display())
+        match export_raw(&t.buffer, Some(&nos), &path) {
+            Ok(n) => {
+                self.prefs.last_export_dir = path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .filter(|s| !s.is_empty());
+                self.prefs_dirty = true;
+                self.status = if filtered {
+                    format!("已导出过滤结果 {n} 行 → {}", path.display())
+                } else {
+                    format!("已导出 {n} 行 → {}", path.display())
+                };
             }
-            Ok(p) => self.status = format!("已导出 {}", p.display()),
             Err(e) => self.status = format!("导出失败: {e:#}"),
         }
     }
@@ -568,14 +588,13 @@ impl LogTailApp {
             (t.view.clone(), filtered)
         };
         let t = &self.tabs[ti];
+        // [v0.13.0] 临时文件走原始行导出（与「导出」同一套所见即所导语义），
+        // 文件名用推荐名（旧版拼完整路径含 `C:/`，Windows 下非法文件名必然失败）
         let dir = std::env::temp_dir();
-        let res = if filtered {
-            export_session_view(&t.buffer, &nos, &t.path_for_export(), &dir)
-        } else {
-            export_session(&t.buffer, &t.path_for_export(), &dir)
-        };
+        let path = dir.join(t.export_file_name());
+        let res = export_raw(&t.buffer, Some(&nos), &path);
         match res {
-            Ok(path) => {
+            Ok(_) => {
                 let sh = cmd.replace("{file}", &path.display().to_string());
                 let (program, args): (&str, Vec<String>) = if cfg!(windows) {
                     ("cmd", vec!["/C".into(), sh])
@@ -1139,6 +1158,12 @@ impl LogTailApp {
             }
         }
 
+        // [v0.13.0] Ctrl+S：导出当前 tab（原始行 .log，同工具栏「导出」）
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
+            self.export_active();
+            return;
+        }
+
         // [v0.2.0] tab 切换：, 前一个 / . 后一个（TUI 同语义）；Ctrl(+Shift)+Tab 同向
         let switch = if ctx.input(|i| i.key_pressed(Key::Comma)) {
             Some(-1)
@@ -1367,7 +1392,15 @@ impl LogTailApp {
                     }
                     ui.separator();
                     let has_tab = self.active_tab_idx().is_some();
-                    if ui.add_enabled(has_tab, egui::Button::new("导出…")).clicked() {
+                    // [v0.13.0] 导出以「有内容可导」为可用条件（视图空 = 缓冲空/过滤无命中）
+                    let can_export = self
+                        .active_tab_idx()
+                        .is_some_and(|ti| !self.tabs[ti].view.is_empty());
+                    if ui
+                        .add_enabled(can_export, egui::Button::new("导出…"))
+                        .on_hover_text("原始行导出为 .log 文件（过滤生效时只导视图行；Ctrl+S）")
+                        .clicked()
+                    {
                         self.export_active();
                         ui.close();
                     }
@@ -1891,6 +1924,15 @@ impl LogTailApp {
                 {
                     ui.ctx().copy_text(text);
                     self.status = format!("已复制视图 {} 行", self.tabs[ti].view.len());
+                }
+                // [v0.13.0] 导出：与「复制结果」成对——小结果复制给 AI，大结果落
+                // .log 文件（原始行原样；过滤生效时只导视图行）
+                if ui
+                    .add_enabled(has_view, egui::Button::new("导出").small())
+                    .on_hover_text("原始行导出为 .log 文件（过滤生效时只导视图行；Ctrl+S）")
+                    .clicked()
+                {
+                    self.export_active();
                 }
                 ui.separator();
 

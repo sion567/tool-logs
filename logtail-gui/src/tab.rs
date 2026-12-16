@@ -302,19 +302,44 @@ impl Tab {
         }
     }
 
-    /// 全路径（状态栏/导出名用）
-    pub fn path_for_export(&self) -> String {
-        match &self.kind {
-            TabKind::Local { path } => path.clone(),
+    /// [v0.13.0] 导出推荐文件名：`{源名}-{时间戳}.log`（另存对话框预填）。
+    /// 本地取源文件名主干（demo.log → demo，落同目录不与源文件撞名）；远程取
+    /// 源名；合并 tab 源名 `+` 连接（超长截断）。源名统一清洗 Windows 非法字符
+    /// （旧版把本地完整路径拼进文件名，`C:/` 冒号斜杠非法 → Windows 必然写盘失败）。
+    pub fn export_file_name(&self) -> String {
+        let base = match &self.kind {
+            TabKind::Local { path } => std::path::Path::new(path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "local".into()),
             TabKind::Remote(r) => r.source_name.clone(),
             TabKind::Merged { names } => {
-                let joined = names.join("-");
-                if joined.chars().count() > 40 {
-                    format!("merged-{}", joined.chars().take(40).collect::<String>())
+                let joined = names.join("+");
+                let s = if joined.chars().count() > 24 {
+                    joined.chars().take(24).collect::<String>()
                 } else {
-                    format!("merged-{joined}")
-                }
+                    joined
+                };
+                format!("merged-{s}")
             }
+        };
+        let base: String = base
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+            .collect();
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        format!("{base}-{stamp}.log")
+    }
+
+    /// [v0.13.0] 导出对话框默认目录：本地 tab = 源文件同目录（导出与源并排，
+    /// 交接/归档最直观）；远程/合并 = None（调用方用上次导出目录兜底）。
+    pub fn export_default_dir(&self) -> Option<String> {
+        match &self.kind {
+            TabKind::Local { path } => std::path::Path::new(path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string()),
+            _ => None,
         }
     }
 
@@ -1464,7 +1489,12 @@ mod tests {
     fn tab标题_本地取文件名_远程取源名() {
         let t = tab();
         assert_eq!(t.title, "demo.log");
-        assert_eq!(t.path_for_export(), "C:/logs/demo.log");
+        // [v0.13.0] 导出推荐名：本地取文件名主干（不含路径），时间戳拼接
+        assert!(t.export_file_name().starts_with("demo-"), "{}", t.export_file_name());
+        assert!(t.export_file_name().ends_with(".log"));
+        assert!(!t.export_file_name().contains('/') && !t.export_file_name().contains(':'),
+            "文件名不含路径分隔符/盘符: {}", t.export_file_name());
+        assert_eq!(t.export_default_dir().as_deref(), Some("C:/logs"), "本地默认导出到源文件同目录");
         let r = Tab::new_remote(
             2,
             &logtail_core::config::SourceConfig {
@@ -1494,6 +1524,32 @@ mod tests {
         assert_eq!(r.title, "prod-api");
         assert!(matches!(r.kind, TabKind::Remote(_)));
         assert_eq!(r.src_type, SourceType::Docker, "docker 源拆 JSON 包壳");
+        // [v0.13.0] 远程/合并推荐名：源名拼接、非法字符清洗、合并超长截断
+        assert!(r.export_file_name().starts_with("prod-api-"), "{}", r.export_file_name());
+        assert_eq!(r.export_default_dir(), None, "远程 tab 无源目录（对话框用上次导出目录兜底）");
+        let m = Tab::new_merged(
+            3,
+            vec![
+                MergedPart {
+                    id: 1,
+                    name: "svc-a/b".into(),
+                    src_type: SourceType::LocalFile,
+                    ended: false,
+                },
+                MergedPart {
+                    id: 2,
+                    name: "svc-very-long-name-that-exceeds".into(),
+                    src_type: SourceType::LocalFile,
+                    ended: false,
+                },
+            ],
+            10,
+        );
+        assert!(
+            m.export_file_name().starts_with("merged-svc-a_b+svc-very-long-na-"),
+            "非法字符清洗 + 截断: {}",
+            m.export_file_name()
+        );
     }
 
     #[test]

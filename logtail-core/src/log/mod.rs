@@ -5,7 +5,7 @@ pub mod color;
 pub mod filter;
 pub mod parser;
 
-pub use buffer::{export_session, export_session_view, LogBuffer};
+pub use buffer::{export_raw, export_session, LogBuffer};
 pub use color::colorize;
 // 键盘层的 routes_to_filter / edit_insert / edit_backspace 属 TUI 输入处理，随 TUI 层走
 pub use filter::{
