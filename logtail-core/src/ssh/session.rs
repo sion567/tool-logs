@@ -44,6 +44,9 @@ impl SessionState {
 pub struct ActiveSession {
     /// [v0.8] SSH 会话句柄；本地流源（LocalFile）为 None（断开时无需 disconnect）
     pub handle: Option<russh::client::Handle<ClientHandler>>,
+    /// [v0.11 JumpProxy] 跳板连接句柄：jump_server 场景必须保活——丢弃即断跳板
+    /// TCP → 隧道随之断开。直连场景为 None。
+    pub jump_handle: Option<russh::client::Handle<ClientHandler>>,
     pub stop_tx: tokio::sync::oneshot::Sender<()>,
     /// [§13] 泵发事件、主循环 try_recv 消费
     pub rx: tokio::sync::mpsc::Receiver<StreamEvent>,
@@ -60,6 +63,15 @@ impl ActiveSession {
     /// 把一个已 exec 的 channel 变成"后台泵"：读流 → 发 rx，EOF 也发一次 Ended 后自退
     pub fn spawn(
         session: russh::client::Handle<ClientHandler>,
+        log: LogStream,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        Self::spawn_with_jump(session, None, log)
+    }
+
+    /// [v0.11 JumpProxy] 跳板场景的 spawn：jump_handle 存进会话保活
+    pub fn spawn_with_jump(
+        session: russh::client::Handle<ClientHandler>,
+        jump: Option<russh::client::Handle<ClientHandler>>,
         mut log: LogStream,
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(1024);
@@ -83,13 +95,14 @@ impl ActiveSession {
                 }
             }
             // [v0.3 P2#10] EOF/报错/停止都走 teardown，不留孤儿进程；
-            // 连接本体由 Handle 的 Drop 兜底关闭
+            // 连接本体由 Handle 的 Drop 兜底关闭（跳板句柄同样 Drop 兜底）
             log.teardown().await;
         });
 
         (
             Self {
                 handle,
+                jump_handle: jump,
                 stop_tx,
                 rx,
             },
@@ -236,6 +249,7 @@ impl ActiveSession {
         (
             Self {
                 handle: None,
+                jump_handle: None,
                 stop_tx,
                 rx,
             },

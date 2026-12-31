@@ -11,9 +11,9 @@
 
 use eframe::egui::{self, Context, RichText};
 use logtail_core::config::Config;
-use toml_edit::{value, DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value, value};
 
-use crate::ui::{LogTailApp, ERR_FG};
+use crate::ui::{ERR_FG, LogTailApp};
 
 // ---------- 表单草稿（GUI 侧数据，与 toml 字段一一对应） ----------
 
@@ -40,6 +40,9 @@ pub struct ServerDraft {
     pub sudo: bool,
     /// None/空 = 未设（sudo 密码缺省复用登录密码）
     pub sudo_password: Option<String>,
+    /// [v0.11 JumpProxy] 跳板机 = 另一条 [[servers]] 的 name；None/空 = 直连。
+    /// NAT 模式 KVM 虚拟机（192.168.122.x）填宿主机的 name
+    pub jump_server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +181,13 @@ pub fn upsert_server(text: &str, d: &ServerDraft) -> Result<String, String> {
                     tbl.remove("sudo_password");
                 }
             }
+            // [v0.11 JumpProxy] 空 = 直连：删除键（不写空值，保持 config 干净）
+            match d.jump_server.as_deref().filter(|s| !s.is_empty()) {
+                Some(js) => set_str(tbl, "jump_server", js),
+                None => {
+                    tbl.remove("jump_server");
+                }
+            }
         }
         None => {
             let mut t = Table::new();
@@ -189,6 +199,9 @@ pub fn upsert_server(text: &str, d: &ServerDraft) -> Result<String, String> {
             t.insert("sudo", value(d.sudo));
             if let Some(sp) = d.sudo_password.as_deref().filter(|s| !s.is_empty()) {
                 t.insert("sudo_password", value(sp));
+            }
+            if let Some(js) = d.jump_server.as_deref().filter(|s| !s.is_empty()) {
+                t.insert("jump_server", value(js));
             }
             aot.push(t);
         }
@@ -377,6 +390,8 @@ struct ServerForm {
     passphrase: String,
     sudo: bool,
     sudo_password: String,
+    /// [v0.11 JumpProxy] 跳板机 name；空串 = 直连
+    jump_server: String,
 }
 
 /// 源表单（六类源字段合一，按 kind_idx 取用）
@@ -494,9 +509,7 @@ impl LogTailApp {
     fn manage_server_list(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("服务器").strong());
-            if self.manage.edit == Edit::None
-                && ui.small_button("＋ 新增").clicked()
-            {
+            if self.manage.edit == Edit::None && ui.small_button("＋ 新增").clicked() {
                 self.manage.srv = ServerForm {
                     port: 22,
                     ..Default::default()
@@ -508,8 +521,16 @@ impl LogTailApp {
         for (i, s) in cfg.servers.iter().enumerate() {
             let auth = s.auth.label();
             let sudo = if s.sudo { " · sudo" } else { "" };
+            let jump = s
+                .jump_server
+                .as_deref()
+                .map(|j| format!(" · 经{j}"))
+                .unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.label(format!("{} → {}@{}:{}{} · {}", s.name, s.user, s.host, s.port, sudo, auth));
+                ui.label(format!(
+                    "{} → {}@{}:{}{}{} · {}",
+                    s.name, s.user, s.host, s.port, sudo, jump, auth
+                ));
                 if self.manage.edit == Edit::None && ui.small_button("编辑").clicked() {
                     self.start_edit_server(i);
                 }
@@ -539,7 +560,9 @@ impl LogTailApp {
                 path.clone(),
                 passphrase.clone().unwrap_or_default(),
             ),
-            logtail_core::config::AuthCfg::Keyring { .. } => (2, String::new(), String::new(), String::new()),
+            logtail_core::config::AuthCfg::Keyring { .. } => {
+                (2, String::new(), String::new(), String::new())
+            }
         };
         self.manage.srv = ServerForm {
             name: s.name.clone(),
@@ -552,13 +575,21 @@ impl LogTailApp {
             passphrase,
             sudo: s.sudo,
             sudo_password: s.sudo_password.clone().unwrap_or_default(),
+            jump_server: s.jump_server.clone().unwrap_or_default(),
         };
         self.manage.edit = Edit::Server(Some(idx));
         self.manage.form_err = None;
     }
 
     fn server_form(&mut self, ui: &mut egui::Ui, cfg: &Config, idx: Option<usize>) {
-        ui.label(RichText::new(if idx.is_some() { "编辑服务器" } else { "新增服务器" }).strong());
+        ui.label(
+            RichText::new(if idx.is_some() {
+                "编辑服务器"
+            } else {
+                "新增服务器"
+            })
+            .strong(),
+        );
         let f = &mut self.manage.srv;
         egui::Grid::new("srv_form").num_columns(2).show(ui, |ui| {
             ui.label("名称");
@@ -585,7 +616,11 @@ impl LogTailApp {
             match f.auth_kind {
                 0 => {
                     ui.label("密码");
-                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(220.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.password)
+                            .password(true)
+                            .desired_width(220.0),
+                    );
                     ui.end_row();
                 }
                 1 => {
@@ -593,13 +628,21 @@ impl LogTailApp {
                     ui.add(egui::TextEdit::singleline(&mut f.key_path).desired_width(220.0));
                     ui.end_row();
                     ui.label("口令（可选）");
-                    ui.add(egui::TextEdit::singleline(&mut f.passphrase).password(true).desired_width(220.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.passphrase)
+                            .password(true)
+                            .desired_width(220.0),
+                    );
                     ui.end_row();
                 }
                 _ => {
                     ui.label("密码");
-                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(220.0))
-                        .on_hover_text("写入系统密钥环（账户 = 服务器名）；留空 = 沿用已有条目");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.password)
+                            .password(true)
+                            .desired_width(220.0),
+                    )
+                    .on_hover_text("写入系统密钥环（账户 = 服务器名）；留空 = 沿用已有条目");
                     ui.end_row();
                 }
             }
@@ -608,10 +651,34 @@ impl LogTailApp {
             ui.end_row();
             if f.sudo {
                 ui.label("sudo 密码");
-                ui.add(egui::TextEdit::singleline(&mut f.sudo_password).password(true).desired_width(220.0))
-                    .on_hover_text("留空 = 复用登录密码");
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.sudo_password)
+                        .password(true)
+                        .desired_width(220.0),
+                )
+                .on_hover_text("留空 = 复用登录密码");
                 ui.end_row();
             }
+            // [v0.11 JumpProxy] 跳板机下拉：列出其他服务器（自己除外）
+            ui.label("跳板机").on_hover_text(
+                "NAT 模式 KVM 虚拟机只有宿主机可达：这里选宿主机条目，本机地址填 192.168.122.x",
+            );
+            let self_name = idx.and_then(|i| cfg.servers.get(i)).map(|s| s.name.clone());
+            egui::ComboBox::from_id_salt("srv_jump")
+                .selected_text(if f.jump_server.is_empty() {
+                    "（直连）"
+                } else {
+                    f.jump_server.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.jump_server, String::new(), "（直连）");
+                    for s in &cfg.servers {
+                        if Some(&s.name) != self_name.as_ref() {
+                            ui.selectable_value(&mut f.jump_server, s.name.clone(), &s.name);
+                        }
+                    }
+                });
+            ui.end_row();
         });
         if f.auth_kind == 2 {
             ui.label(
@@ -670,14 +737,27 @@ impl LogTailApp {
                 AuthDraft::Keyring
             }
         };
+        // [v0.11 JumpProxy] 跳板校验：必须指向已存在的其他服务器（先建跳板条目再引用）
+        let jump = f.jump_server.trim().to_string();
+        if !jump.is_empty() {
+            if jump == f.name.trim() {
+                return Err("跳板机不能是服务器自己（自引用无意义）".into());
+            }
+            if !cfg.servers.iter().any(|s| s.name == jump) {
+                return Err(format!(
+                    "跳板机 {jump} 不在服务器列表里（先建该服务器条目）"
+                ));
+            }
+        }
         let draft = ServerDraft {
-            name,
+            name: f.name.trim().to_string(),
             host: f.host.trim().to_string(),
             port: f.port,
             user: f.user.trim().to_string(),
             auth,
             sudo: f.sudo,
             sudo_password: (!f.sudo_password.is_empty()).then(|| f.sudo_password.clone()),
+            jump_server: (!jump.is_empty()).then_some(jump),
         };
         self.write_config_transformed(|text| upsert_server(text, &draft), "服务器已保存")
     }
@@ -778,7 +858,14 @@ impl LogTailApp {
     }
 
     fn source_form(&mut self, ui: &mut egui::Ui, cfg: &Config, idx: Option<usize>) {
-        ui.label(RichText::new(if idx.is_some() { "编辑源" } else { "新增源" }).strong());
+        ui.label(
+            RichText::new(if idx.is_some() {
+                "编辑源"
+            } else {
+                "新增源"
+            })
+            .strong(),
+        );
         let f = &mut self.manage.src;
         let local = f.kind_idx == 5;
         egui::Grid::new("src_form").num_columns(2).show(ui, |ui| {
@@ -788,7 +875,11 @@ impl LogTailApp {
             if !local {
                 ui.label("服务器");
                 egui::ComboBox::from_id_salt("src_server")
-                    .selected_text(if f.server.is_empty() { "（选择）" } else { &f.server })
+                    .selected_text(if f.server.is_empty() {
+                        "（选择）"
+                    } else {
+                        &f.server
+                    })
                     .show_ui(ui, |ui| {
                         for s in &cfg.servers {
                             ui.selectable_value(&mut f.server, s.name.clone(), &s.name);
@@ -948,11 +1039,7 @@ impl LogTailApp {
             }
             f.server.clone()
         };
-        let draft = SourceDraft {
-            name,
-            server,
-            kind,
-        };
+        let draft = SourceDraft { name, server, kind };
         self.write_config_transformed(|text| upsert_source(text, &draft), "源已保存")
     }
 
@@ -981,7 +1068,10 @@ impl LogTailApp {
                 parts.join(" · ")
             };
             ui.horizontal(|ui| {
-                ui.label(format!("{key} · {}（{desc}）", pc.name.clone().unwrap_or_else(|| key.clone())));
+                ui.label(format!(
+                    "{key} · {}（{desc}）",
+                    pc.name.clone().unwrap_or_else(|| key.clone())
+                ));
                 if self.manage.edit == Edit::None && ui.small_button("编辑").clicked() {
                     self.start_edit_preset(key);
                 }
@@ -1114,7 +1204,11 @@ impl LogTailApp {
     }
 
     /// 表单底部公共动作条（保存 / 取消 + 错误行）
-    fn form_actions(&mut self, ui: &mut egui::Ui, save: impl FnOnce(&mut Self) -> Result<(), String>) {
+    fn form_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        save: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) {
         ui.horizontal(|ui| {
             if ui.button("保存").clicked() {
                 match save(self) {
@@ -1132,7 +1226,10 @@ impl LogTailApp {
     }
 
     /// 读 config.toml 文本 → 变换 → 备份 + 写盘 + 重载缓存；Err 冒泡给表单/调用方
-    fn transform_config(&mut self, f: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    fn transform_config(
+        &mut self,
+        f: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
         let path = logtail_core::config::config_dir().join("config.toml");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let new = f(&text)?;
@@ -1168,7 +1265,12 @@ impl LogTailApp {
             return;
         }
         match self.transform_config(|text| set_remember_last_source(text, on)) {
-            Ok(()) => self.status = format!("启动恢复上次激活源：{}（已写入 config.toml）", if on { "开" } else { "关" }),
+            Ok(()) => {
+                self.status = format!(
+                    "启动恢复上次激活源：{}（已写入 config.toml）",
+                    if on { "开" } else { "关" }
+                )
+            }
             Err(e) => self.status = e,
         }
     }
@@ -1231,7 +1333,10 @@ since = "1h"
     fn 开关_改值且保留行尾注释() {
         let out = set_remember_last_source(SAMPLE, false).unwrap();
         assert!(out.contains("remember_last_source = false"), "{out}");
-        assert!(out.contains("# 退出记住激活源与模式"), "行尾注释保留: {out}");
+        assert!(
+            out.contains("# 退出记住激活源与模式"),
+            "行尾注释保留: {out}"
+        );
         assert!(out.contains("default_tail = 500"), "其余键不动");
         let cfg: Config = toml::from_str(&out).unwrap();
         assert!(!cfg.general.remember_last_source);
@@ -1259,6 +1364,7 @@ since = "1h"
             auth: AuthDraft::Keyring,
             sudo: true,
             sudo_password: Some("sudopw".into()),
+            jump_server: None,
         };
         let out = upsert_server(SAMPLE, &d).unwrap();
         let cfg: Config = toml::from_str(&out).unwrap();
@@ -1281,6 +1387,7 @@ since = "1h"
             },
             sudo: false,
             sudo_password: None,
+            jump_server: None,
         };
         let out2 = upsert_server(SAMPLE, &d2).unwrap();
         let cfg2: Config = toml::from_str(&out2).unwrap();
@@ -1320,7 +1427,11 @@ since = "1h"
         let out = upsert_source(SAMPLE, &d).unwrap();
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.sources.len(), 2);
-        let s = cfg.sources.iter().find(|s| s.name == "staging-api").unwrap();
+        let s = cfg
+            .sources
+            .iter()
+            .find(|s| s.name == "staging-api")
+            .unwrap();
         assert!(matches!(
             &s.source,
             LogSource::Docker { container, tail, follow, .. }
@@ -1363,7 +1474,12 @@ since = "1h"
                     limit: 500,
                 },
             ),
-            ("cmd", SourceKindDraft::Command { cmd: "tail -f /x".into() }),
+            (
+                "cmd",
+                SourceKindDraft::Command {
+                    cmd: "tail -f /x".into(),
+                },
+            ),
         ] {
             let d = SourceDraft {
                 name: name.into(),
@@ -1445,6 +1561,7 @@ since = "1h"
             auth: AuthDraft::Password("new-pw".into()),
             sudo: false,
             sudo_password: None,
+            jump_server: None,
         };
         let out = upsert_server(&sample, &d).unwrap();
         assert!(out.contains("future_key = 1"), "未管键保留: {out}");
@@ -1470,11 +1587,45 @@ since = "1h"
                 auth: AuthDraft::Password("p".into()),
                 sudo: false,
                 sudo_password: None,
+                jump_server: None,
             },
         )
         .unwrap();
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.servers.len(), 1);
+    }
+
+    /// [v0.11 JumpProxy] jump_server 定点写/删：带跳板新增 → 键存在；改回直连 → 键删除
+    #[test]
+    fn 服务器_跳板机字段_写入与清除() {
+        let d = ServerDraft {
+            name: "vm1".into(),
+            host: "192.168.122.50".into(),
+            port: 22,
+            user: "root".into(),
+            auth: AuthDraft::Password("p".into()),
+            sudo: false,
+            sudo_password: None,
+            jump_server: Some("prod-01".into()),
+        };
+        let out = upsert_server(SAMPLE, &d).unwrap();
+        let cfg: Config = toml::from_str(&out).unwrap();
+        let s = cfg.servers.iter().find(|s| s.name == "vm1").unwrap();
+        assert_eq!(s.jump_server.as_deref(), Some("prod-01"));
+
+        // 改回直连：jump_server 键应被删除（不落空值）
+        let d2 = ServerDraft {
+            jump_server: None,
+            ..d.clone()
+        };
+        let out2 = upsert_server(&out, &d2).unwrap();
+        assert!(
+            !out2.contains("jump_server"),
+            "直连应删除 jump_server 键: {out2}"
+        );
+        let cfg2: Config = toml::from_str(&out2).unwrap();
+        let s2 = cfg2.servers.iter().find(|s| s.name == "vm1").unwrap();
+        assert_eq!(s2.jump_server, None);
     }
 
     // 供 trait 空实现编译检查（无实际逻辑）

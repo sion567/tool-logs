@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 pub use load::{append_log, config_dir, load, load_state, save_state, StateFile};
-pub use server::{AuthCfg, ServerConfig};
+pub use server::{AuthCfg, JumpTarget, ServerConfig};
 pub use source_cfg::SourceConfig;
 
 /// [v0.9] UI 显示设置（§12 可配置化）：config `[ui]` 节为默认值，

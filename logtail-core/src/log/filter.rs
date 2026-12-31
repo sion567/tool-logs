@@ -23,7 +23,10 @@ impl FilterMode {
     /// [v0.11.0] AND 组合：非 None 的模式串成链，单元素退化为该模式本身。
     /// 全空 → None（不过滤）
     pub fn all(modes: Vec<FilterMode>) -> FilterMode {
-        let mut list: Vec<FilterMode> = modes.into_iter().filter(|m| *m != FilterMode::None).collect();
+        let mut list: Vec<FilterMode> = modes
+            .into_iter()
+            .filter(|m| *m != FilterMode::None)
+            .collect();
         match list.len() {
             0 => FilterMode::None,
             1 => list.pop().unwrap(),
@@ -283,11 +286,13 @@ mod tests {
             b.push(line(lvl, &raw));
         }
         // ctx=2：[0..4] ∪ [5..9] 相邻合并 → 0..9 连续，且含不命中的堆栈行
-        let (view, hits) = rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 2);
+        let (view, hits) =
+            rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 2);
         assert_eq!(hits, vec![2, 7]);
         assert_eq!(view, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         // ctx=1：[1..3] ∪ [6..8] 两段独立
-        let (view, hits) = rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 1);
+        let (view, hits) =
+            rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 1);
         assert_eq!(hits, vec![2, 7]);
         assert_eq!(view, vec![1, 2, 3, 6, 7, 8]);
         // 级别只约束命中：两个 ERROR 都命中，Unknown 堆栈行只以上下文身份可见
@@ -295,12 +300,17 @@ mod tests {
         assert_eq!(hits, vec![2, 7]);
         assert_eq!(view, vec![1, 2, 3, 6, 7, 8]);
         // 级别把 Unknown 行挡在命中之外（只当上下文，不当命中）
-        let (view, hits) =
-            rebuild_view_ctx(&b, &FilterMode::Text("stack line 4".into()), LevelFilter::Error, 3);
+        let (view, hits) = rebuild_view_ctx(
+            &b,
+            &FilterMode::Text("stack line 4".into()),
+            LevelFilter::Error,
+            3,
+        );
         assert!(hits.is_empty(), "Unknown 行被级别挡住，不产生命中");
         assert!(view.is_empty());
         // ctx=0 等价 rebuild_view
-        let (view, hits) = rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 0);
+        let (view, hits) =
+            rebuild_view_ctx(&b, &FilterMode::Text("hit".into()), LevelFilter::All, 0);
         assert_eq!(hits, vec![2, 7]);
         assert_eq!(view, hits);
         // 区间钳到窗口内：命中 no=2、ctx=5 → 前钳到 0，不越界

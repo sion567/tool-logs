@@ -72,12 +72,7 @@ mod tests {
     /// 抽不到行内 ts，合并时间线里 journal 源整段失去排序锚点
     #[test]
     fn journal_命令带_short_iso输出() {
-        let cmd = journal_command(
-            "systemd",
-            None,
-            &ModeVariant::Full,
-        )
-        .unwrap();
+        let cmd = journal_command("systemd", None, &ModeVariant::Full).unwrap();
         assert!(
             cmd.contains("--output=short-iso"),
             "命令需含 short-iso 输出: {cmd}"

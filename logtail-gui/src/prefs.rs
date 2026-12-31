@@ -61,8 +61,8 @@ pub struct Theme {
 
 /// 主题预设：经典白底（历史默认）/ 豆沙绿护眼（UI 同事 CSS 配色）/ 暗黑。
 /// LazyLock：String 字段不能进 const 上下文
-pub static THEMES: std::sync::LazyLock<Vec<(&'static str, Theme)>> = std::sync::LazyLock::new(
-    || {
+pub static THEMES: std::sync::LazyLock<Vec<(&'static str, Theme)>> =
+    std::sync::LazyLock::new(|| {
         vec![
             (
                 "经典白底",
@@ -89,8 +89,7 @@ pub static THEMES: std::sync::LazyLock<Vec<(&'static str, Theme)>> = std::sync::
                 },
             ),
         ]
-    },
-);
+    });
 
 impl Default for Theme {
     fn default() -> Self {
@@ -130,9 +129,15 @@ pub const COLOR_PRESETS: &[(&str, &[(&str, &str)])] = &[
     (
         "K8s",
         &[
-            (r"OOMKilled|Back-off|Evicted|FailedScheduling|FailedMount", "#C00000"),
+            (
+                r"OOMKilled|Back-off|Evicted|FailedScheduling|FailedMount",
+                "#C00000",
+            ),
             (r"Readiness probe failed|Liveness probe failed", "#B06A00"),
-            (r"Started container|Created container|Successfully pulled", "#1A7A1A"),
+            (
+                r"Started container|Created container|Successfully pulled",
+                "#1A7A1A",
+            ),
             (r"Scaled up replica set|SuccessfulCreate", "#1F6FA8"),
         ],
     ),
@@ -143,7 +148,10 @@ pub const COLOR_PRESETS: &[(&str, &[(&str, &str)])] = &[
             (r"Access denied for user", "#C00000"),
             (r"Duplicate entry", "#B06A00"),
             (r"[Ss]low query|Query execution time", "#B06A00"),
-            (r"connection pool (exhausted|shutdown)|CannotGetJdbcConnection", "#C00000"),
+            (
+                r"connection pool (exhausted|shutdown)|CannotGetJdbcConnection",
+                "#C00000",
+            ),
             (r"BEGIN|COMMIT|ROLLBACK", "#1F6FA8"),
         ],
     ),
@@ -155,7 +163,10 @@ pub const COLOR_PRESETS: &[(&str, &[(&str, &str)])] = &[
                 "#C00000",
             ),
             (r"Circular (view path|reference|dependenc)", "#B06A00"),
-            (r"Tomcat started on port|Started \w+ ?Application in", "#1A7A1A"),
+            (
+                r"Tomcat started on port|Started \w+ ?Application in",
+                "#1A7A1A",
+            ),
             (r#"Mapped "\{[^}]*\}""#, "#808080"),
         ],
     ),
@@ -165,7 +176,10 @@ pub const COLOR_PRESETS: &[(&str, &[(&str, &str)])] = &[
             (r"Out of memory|oom-?killer|kernel panic", "#C00000"),
             (r"Segmentation fault|segfault|core dumped", "#C00000"),
             (r"No space left on device|disk I/O error", "#C00000"),
-            (r"Failed password|Invalid user|authentication failure", "#B06A00"),
+            (
+                r"Failed password|Invalid user|authentication failure",
+                "#B06A00",
+            ),
             (r"systemd\[1\]: (Started|Stopped)", "#808080"),
         ],
     ),
@@ -520,8 +534,14 @@ mod tests {
             .map(|(p, _)| regex::Regex::new(p).unwrap())
             .collect();
         let cases = [
-            ("2026-11-21 10:00:01.123  INFO [main] c.i.Main - started", true),
-            ("2026-11-21 10:00:01.123 [main] INFO c.i.Main - started", true),
+            (
+                "2026-11-21 10:00:01.123  INFO [main] c.i.Main - started",
+                true,
+            ),
+            (
+                "2026-11-21 10:00:01.123 [main] INFO c.i.Main - started",
+                true,
+            ),
             ("2026-11-21 10:00:01.123 [ERROR] c.i.Main - boom", true),
             ("java.lang.NullPointerException: x", true),
             // 类名不误染：TraceFilter 非全大写 TRACE，ErrorReportValve 非 ERROR 词

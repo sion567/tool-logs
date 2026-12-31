@@ -37,6 +37,8 @@ auth = { type = "password", password = "change-me" }   # 具名字段
 # 再把上面一行换成：
 # auth = { type = "keyring" }                           # 账户名默认 = 服务器 name
 # auth = { type = "keyring", account = "共享账户" }      # 多服务器共用一份凭据时
+# 跳板机（§JumpProxy）：NAT 模式 KVM 虚拟机只有宿主机可达时，虚拟机条目加一行
+# jump_server = "prod-01"     # 值 = 另一条 [[servers]] 的 name；宿主机条目本身照常直连
 
 [[sources]]
 name = "prod-api"

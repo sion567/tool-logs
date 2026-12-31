@@ -123,7 +123,9 @@ impl LogTailApp {
             active: 0,
             next_id: 1,
             pump: crate::pump::spawn(),
-            status: "「文件 → 打开文件」或把 .log 拖进窗口；「文件 → 连接源」看 config.toml 里的远程源".into(),
+            status:
+                "「文件 → 打开文件」或把 .log 拖进窗口；「文件 → 连接源」看 config.toml 里的远程源"
+                    .into(),
             font_ok,
             first_frame: true,
             pending_files: initial_files,
@@ -312,6 +314,14 @@ impl LogTailApp {
             self.status = format!("源 {} 引用的服务器 \"{}\" 不存在", sc.name, sc.server);
             return;
         };
+        // [v0.11 JumpProxy] 跳板解析（缺名/自引用在此报错，不建 tab）
+        let jump = match srv.resolved_jump(&cfg.servers) {
+            Ok(j) => j,
+            Err(e) => {
+                self.status = format!("跳板配置有误: {e}");
+                return;
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
         let mut t = Tab::new_remote(id, sc, srv, self.prefs.max_lines);
@@ -324,6 +334,7 @@ impl LogTailApp {
             crate::pump::RemoteConnect {
                 id,
                 server: srv.clone(),
+                jump,
                 source,
                 mode: ModeVariant::Full,
                 prefilter: None,
@@ -348,9 +359,23 @@ impl LogTailApp {
             let old_id = t.id;
             let new_id = self.next_id;
             self.next_id += 1;
+            // [v0.11 JumpProxy] 按当前 config 解析跳板（tab 里存的是旧 server 快照）
+            let servers = self
+                .remote_cfg
+                .as_ref()
+                .map(|c| c.servers.as_slice())
+                .unwrap_or(&[]);
+            let jump = match r.server.resolved_jump(servers) {
+                Ok(j) => j,
+                Err(e) => {
+                    self.status = format!("跳板配置有误: {e}");
+                    return;
+                }
+            };
             let rc = crate::pump::RemoteConnect {
                 id: new_id,
                 server: r.server.clone(),
+                jump,
                 // [v0.11.0 修复] 重连回放窗口同样跟随 GUI 行数上限
                 source: source_with_gui_tail(&r.source, self.prefs.max_lines),
                 mode: t.mode.clone(),
@@ -468,7 +493,9 @@ impl LogTailApp {
                     .and_then(|c| c.sources.iter().find(|s| s.name == source).cloned());
                 match sc {
                     Some(sc) => self.open_remote(&sc),
-                    None => self.status = format!("上次的源 {source} 不在 config.toml 里，未自动连接"),
+                    None => {
+                        self.status = format!("上次的源 {source} 不在 config.toml 里，未自动连接")
+                    }
                 }
             }
         }
@@ -532,7 +559,9 @@ impl LogTailApp {
                 t.export_default_dir(),
             )
         };
-        let mut dialog = rfd::FileDialog::new().set_title("导出日志").set_file_name(&file_name);
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("导出日志")
+            .set_file_name(&file_name);
         // 默认目录优先级：本地源文件目录 > 上次导出目录 > 系统默认
         if let Some(dir) = default_dir.or_else(|| self.prefs.last_export_dir.clone())
             && std::path::Path::new(&dir).is_dir()
@@ -644,21 +673,31 @@ impl LogTailApp {
                 }
                 _ => {
                     let Some(srv) = cfg.servers.iter().find(|s| s.name == sc.server) else {
-                        self.status = format!(
-                            "源 {name} 引用的服务器 \"{}\" 不存在，已跳过",
-                            sc.server
-                        );
+                        self.status =
+                            format!("源 {name} 引用的服务器 \"{}\" 不存在，已跳过", sc.server);
                         self.next_id -= 1; // 回收未用 id
                         continue;
                     };
-                    cmds.push(PumpCmd::ConnectRemote(Box::new(crate::pump::RemoteConnect {
-                        id: pid,
-                        server: srv.clone(),
-                        // [v0.11.0 修复] 合并成员同样按 GUI 行数上限拉取
-                        source: source_with_gui_tail(&sc.source, self.prefs.max_lines),
-                        mode: ModeVariant::Full,
-                        prefilter: None,
-                    })));
+                    // [v0.11 JumpProxy] 跳板解析失败 → 该源跳过（其余源继续）
+                    let jump = match srv.resolved_jump(&cfg.servers) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            self.status = format!("源 {name} 跳板配置有误: {e}");
+                            self.next_id -= 1; // 回收未用 id
+                            continue;
+                        }
+                    };
+                    cmds.push(PumpCmd::ConnectRemote(Box::new(
+                        crate::pump::RemoteConnect {
+                            id: pid,
+                            server: srv.clone(),
+                            jump,
+                            // [v0.11.0 修复] 合并成员同样按 GUI 行数上限拉取
+                            source: source_with_gui_tail(&sc.source, self.prefs.max_lines),
+                            mode: ModeVariant::Full,
+                            prefilter: None,
+                        },
+                    )));
                 }
             }
             parts.push(crate::tab::MergedPart {
@@ -698,8 +737,10 @@ impl LogTailApp {
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("勾选要合并进同一条时间线的源；每行带源名标签，按时间戳排序显示。")
-                        .weak(),
+                    RichText::new(
+                        "勾选要合并进同一条时间线的源；每行带源名标签，按时间戳排序显示。",
+                    )
+                    .weak(),
                 );
                 ui.separator();
                 for sc in &cfg.sources {
@@ -911,9 +952,9 @@ impl LogTailApp {
                 .color_rules
                 .iter()
                 .filter_map(|r| {
-                    regex::Regex::new(&r.pattern).ok().and_then(|re| {
-                        Color32::from_hex(&r.color).ok().map(|c| (re, c, r.bold))
-                    })
+                    regex::Regex::new(&r.pattern)
+                        .ok()
+                        .and_then(|re| Color32::from_hex(&r.color).ok().map(|c| (re, c, r.bold)))
                 })
                 .collect();
             self.color_rule_key = key;
@@ -1035,7 +1076,10 @@ impl LogTailApp {
             .open(&mut open)
             .default_width(520.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new("把当前视图写成临时文件后执行（{file} = 临时 .log 路径）：").weak());
+                ui.label(
+                    RichText::new("把当前视图写成临时文件后执行（{file} = 临时 .log 路径）：")
+                        .weak(),
+                );
                 if ui
                     .add(
                         TextEdit::singleline(&mut self.prefs.viewer_cmd)
@@ -1104,7 +1148,10 @@ impl LogTailApp {
         self.remote_cfg_err = None;
         let path = logtail_core::config::config_dir().join("config.toml");
         open_in_text_editor(&path);
-        self.status = format!("已用系统编辑器打开 {}（改完重开「连接源」即生效）", path.display());
+        self.status = format!(
+            "已用系统编辑器打开 {}（改完重开「连接源」即生效）",
+            path.display()
+        );
     }
 
     /// [v0.2.4] 文件管理器打开配置目录（config.toml / gui.toml / 排障日志所在处）
@@ -1267,7 +1314,8 @@ impl LogTailApp {
 fn source_with_gui_tail(source: &LogSource, max_lines: usize) -> LogSource {
     let mut s = source.clone();
     match &mut s {
-        LogSource::Docker { tail, .. } | LogSource::File { tail, .. }
+        LogSource::Docker { tail, .. }
+        | LogSource::File { tail, .. }
         | LogSource::LocalFile { tail, .. } => *tail = max_lines.max(1),
         _ => {}
     }
@@ -1733,10 +1781,9 @@ impl LogTailApp {
                 let mut close: Option<usize> = None;
                 for (i, t) in self.tabs.iter().enumerate() {
                     let tooltip = match &t.kind {
-                        TabKind::Local { path } => format!(
-                            "{path} · {:.1} MB",
-                            t.file_size as f64 / (1024.0 * 1024.0)
-                        ),
+                        TabKind::Local { path } => {
+                            format!("{path} · {:.1} MB", t.file_size as f64 / (1024.0 * 1024.0))
+                        }
                         TabKind::Remote(r) => format!(
                             "{}@{}:{} · {}",
                             r.server.user, r.server.host, r.server.port, r.source_name
@@ -1765,8 +1812,10 @@ impl LogTailApp {
                 // 激活源的详细信息（BareTail：文件身份跟在标签区）
                 let Some(ti) = self.active_tab_idx() else {
                     ui.label(
-                        RichText::new("（没有打开的日志——拖入 .log 文件或菜单「文件 → 打开文件」）")
-                            .weak(),
+                        RichText::new(
+                            "（没有打开的日志——拖入 .log 文件或菜单「文件 → 打开文件」）",
+                        )
+                        .weak(),
                     );
                     return;
                 };
@@ -2364,7 +2413,11 @@ impl LogTailApp {
             let follow_now = self.tabs[ti].follow;
             let head = format!(
                 "[{title}] {}",
-                if follow_now { "● 跟随" } else { "‖ 暂停" }
+                if follow_now {
+                    "● 跟随"
+                } else {
+                    "‖ 暂停"
+                }
             );
             ui.horizontal(|ui| {
                 ui.set_min_height(18.0);
@@ -2379,15 +2432,18 @@ impl LogTailApp {
         } else {
             0.0
         };
-        let content_size = egui::vec2(
-            (size.x - ruler_w).max(80.0),
-            (size.y - head_h).max(60.0),
-        );
+        let content_size = egui::vec2((size.x - ruler_w).max(80.0), (size.y - head_h).max(60.0));
         let (row_h, font_size, follow, jump, prev_inner_h) = {
             let tab = &mut self.tabs[ti];
             tab.ensure_view(dedupe, self.prefs.fold_hits);
             let fs = self.prefs.font_size;
-            (fs * pal.line_height, fs, tab.follow, tab.jump_to_end, tab.last_inner_h)
+            (
+                fs * pal.line_height,
+                fs,
+                tab.follow,
+                tab.jump_to_end,
+                tab.last_inner_h,
+            )
         };
         let fm = self.tabs[ti].active_filter();
         let n = self.tabs[ti].display.len();
@@ -2469,7 +2525,9 @@ impl LogTailApp {
                         // （最新在顶）；dedupe 组为 display 单元整体换位，
                         // 选中/右键/复制全按 line_no，不受行序影响
                         let di = if reverse { n - 1 - i } else { i };
-                        let Some(&(no, group_n)) = tab.display.get(di) else { continue };
+                        let Some(&(no, group_n)) = tab.display.get(di) else {
+                            continue;
+                        };
                         // [v0.11.0] level/level_explicit 不再上色（级别色归规则），
                         // 详情条等需要时另行取用；行渲染只认 raw/ts
                         let Some((raw, _level, ts, trace)) = tab
@@ -2536,7 +2594,10 @@ impl LogTailApp {
                             color,
                         );
                         ui.painter().galley(
-                            egui::pos2(rect.left() + 3.0 + indent - tab.h_scroll_x, rect.top() + 2.0),
+                            egui::pos2(
+                                rect.left() + 3.0 + indent - tab.h_scroll_x,
+                                rect.top() + 2.0,
+                            ),
                             galley,
                             color,
                         );
@@ -2548,8 +2609,7 @@ impl LogTailApp {
                             tab.detail_line = Some(no);
                         }
                         if resp.clicked() {
-                            let (shift, ctrl) =
-                                ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+                            let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
                             if ctrl && !shift {
                                 tab.toggle_extra(no);
                             } else if shift && tab.selected.is_some() {
@@ -2751,12 +2811,14 @@ impl LogTailApp {
                 .filter(|p| ruler.contains(*p));
             if let Some(p) = pos_in {
                 painter.line_segment(
-                    [egui::pos2(ruler.left(), p.y), egui::pos2(ruler.right(), p.y)],
+                    [
+                        egui::pos2(ruler.left(), p.y),
+                        egui::pos2(ruler.right(), p.y),
+                    ],
                     (1.0, WARN_FG),
                 );
             }
-            let vis_row_of_y =
-                |y: f32| ((y / ruler_h * n_f).floor() as usize).min(n - 1);
+            let vis_row_of_y = |y: f32| ((y / ruler_h * n_f).floor() as usize).min(n - 1);
             let nearest = |y: f32| -> Option<(usize, bool)> {
                 let mut best: Option<(usize, bool, f32)> = None;
                 for &(di, is_err) in &marks {
@@ -2855,7 +2917,21 @@ impl LogTailApp {
                     ui.label("就绪");
                     return;
                 };
-                let (title, total, hits, hit_count, ctx, state_label, follow, size_mb, is_local, path, server_name, mode_label, prefilter) = {
+                let (
+                    title,
+                    total,
+                    hits,
+                    hit_count,
+                    ctx,
+                    state_label,
+                    follow,
+                    size_mb,
+                    is_local,
+                    path,
+                    server_name,
+                    mode_label,
+                    prefilter,
+                ) = {
                     let t = &mut self.tabs[ti];
                     let dedupe = self.prefs.dedupe;
                     t.ensure_view(dedupe, self.prefs.fold_hits);
@@ -2870,9 +2946,7 @@ impl LogTailApp {
                             (true, Some(path.clone()), String::new(), String::new(), None)
                         }
                         // [v0.11.0] 合并 tab：无 server/文件元数据，视同本地栏位
-                        TabKind::Merged { .. } => {
-                            (true, None, String::new(), String::new(), None)
-                        }
+                        TabKind::Merged { .. } => (true, None, String::new(), String::new(), None),
                         TabKind::Remote(r) => (
                             false,
                             None,
@@ -2935,9 +3009,7 @@ impl LogTailApp {
                 ui.separator();
                 ui.label(&self.status);
                 if !self.font_ok {
-                    ui.label(
-                        RichText::new("⚠ 未找到中文字体，中文可能显示异常").color(WARN_FG),
-                    );
+                    ui.label(RichText::new("⚠ 未找到中文字体，中文可能显示异常").color(WARN_FG));
                 }
             });
         });
@@ -3088,7 +3160,11 @@ fn draw_tab_button(
     let painter = ui.painter();
     let mark_g = painter.layout_no_wrap(mark.into(), font.clone(), mark_color);
     let mark_w = mark_g.size().x; // galley 会被 galley() 拿走所有权，宽度先取出
-    let title_color = if active { Color32::BLACK } else { Color32::from_rgb(60, 60, 60) };
+    let title_color = if active {
+        Color32::BLACK
+    } else {
+        Color32::from_rgb(60, 60, 60)
+    };
     let title_g = painter.layout_no_wrap(title.into(), font, title_color);
     let pad = 8.0;
     let w = (pad + mark_w + title_g.size().x + TAB_CLOSE_W + pad).min(TAB_MAX_W);
@@ -3115,13 +3191,13 @@ fn draw_tab_button(
     let title_x = text_x + mark_w + 2.0;
     let title_w = rect.right() - TAB_CLOSE_W - title_x;
     if title_w > 0.0 {
-        let clip = egui::Rect::from_min_size(
-            egui::pos2(title_x, rect.top()),
-            egui::vec2(title_w, TAB_H),
+        let clip =
+            egui::Rect::from_min_size(egui::pos2(title_x, rect.top()), egui::vec2(title_w, TAB_H));
+        ui.painter().with_clip_rect(clip).galley(
+            egui::pos2(title_x, rect.center().y - title_g.size().y / 2.0),
+            title_g,
+            title_color,
         );
-        ui.painter()
-            .with_clip_rect(clip)
-            .galley(egui::pos2(title_x, rect.center().y - title_g.size().y / 2.0), title_g, title_color);
     }
 
     // × 区：整钮悬停时显现，自身悬停变红
@@ -3163,7 +3239,9 @@ fn open_in_text_editor(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("notepad").arg(path).spawn();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").args(["-t", &path.display().to_string()]).spawn();
+    let _ = std::process::Command::new("open")
+        .args(["-t", &path.display().to_string()])
+        .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }

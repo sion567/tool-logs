@@ -52,6 +52,17 @@
 | 冷启动还要手动选源，不算严格"一键" | `remember_last_source`，启动自动连上次源；§1.2"多 tab"标注 MVP=切换、v0.5=同屏 | §1.2、§8、§四 D5 |
 
 
+## 变更记录（v0.11，russh 0.67.1 升级 + JumpProxy 跳板：KVM NAT 虚拟机可达）
+
+两件事一起做（升级在先、跳板随后，跳板代码只写一遍）：**① russh 0.44 → 0.67.1**——0.67.0/0.67.1 修了一揽子安全加固（server 端 DoS GHSA-387r-hq4c-4xqq、client 默认拒绝 server 主动开 channel、pre-auth rekey 限制、DH 指数封顶；生产纯 client 不受旧洞影响，升级取稳健性收益），API 迁移点：client/server `Handler` 改原生 async fn in trait（`async-trait` 依赖删除）、`check_server_key` 参数改 `&PublicKeyOrCertificate`（只对普通公钥记 TOFU 指纹，0.67.1 起仅首连 KEX 触发、rekey 走独立回调默认拒绝换钥——TOFU 语义反而更严）、认证返回 `AuthResult`（`.success()`）、`authenticate_publickey` 收 `PrivateKeyWithHashAlg`（RSA 哈希经 `best_supported_rsa_hash` 协商）、`Session::data/eof/close` 返回 `Result`、`KeyPair`→`PrivateKey`、server `Config` 非 exhaustive（default 后改字段）、server channel-open 回调改 `ChannelOpenHandle` 显式 accept。**加密后端选 ring**：0.66 起默认 aws-lc-rs 在 Windows MSVC 需要 NASM（构建环境没有），`default-features=false` + `ring` + 按 0.67 默认集等量重开算法 features（AES CBC/CTR/GCM、ECDH/DH/ML-KEM、RSA/ECDSA/ML-DSA、key-encryption、SHA-1、flate2），功能面与 default 完全一致。**russh 依赖收敛到 core**（TUI 只用的 `Disconnect` 经 `logtail_core::ssh::Disconnect` 重导出，features 声明单点化）：
+
+- **core**：`ssh/client.rs` `connect_with` 拆出 `tofu_and_auth` 后半段（直连/跳板共用）；新增 `connect_via`/`connect_via_with`——先认证跳板，`channel_open_direct_tcpip` 开隧道，目标 SSH 握手跑在 `ChannelStream` 上（`client::connect_stream`），**跳板句柄必须保活**（丢弃即断 TCP→隧道断），返回 `(jump_handle, target_handle)`；`ssh/session.rs` `ActiveSession` 增 `jump_handle` 字段 + `spawn_with_jump`；`config/server.rs` `ServerConfig.jump_server: Option<String>`（serde default，引用另一条 [[servers]] 的 name）+ `JumpTarget` + `resolved_jump(&[ServerConfig])`（按名解析、Keyring 同步解析成 Password、缺名/自引用给可操作错误；单层跳板无环可成）；`ssh/testing.rs` 测试桩补 `channel_open_direct_tcpip`（accept 后 `copy_bidirectional` 桥接真实 TCP，模拟 sshd 本地转发）——跳板链路可全 in-process 端到端测
+- **TUI**：`do_connect` 增 `jump` 参数（`connect_source` 里经 `resolved_jump` 解析，失败不进 Connecting 态）；会话移除/重连路径同步断开 jump_handle；russh 直依赖删除
+- **GUI**：`pump::RemoteConnect` 增 `jump` 字段（**UI 线程构造命令时解析好**，pump 线程只消费）；`remote::connect_session` 跳板或直连；三个连接入口（连接源/重连/合并时间线）都经当前 config 解析跳板；管理窗口服务器表单加「跳板机」下拉（列出其他服务器、自己排除、（直连）= 删除键），保存校验存在性与自引用；服务器列表展示 `· 经<跳板>`
+- **已知边界**：单层跳板（不做"跳板的跳板"，KVM NAT 场景够用）；跳板与目标各自独立 TOFU（known_hosts 两条指纹）；桥接模式虚拟机=普通主机直连，不填 jump_server 即可
+
+**测试**：core `resolved_jump_直连与跳板解析与错误路径`（None/解析/Keyring 跳板/缺名/自引用/toml 进出）、集成 `跳板代理_经direct_tcpip隧道拉取日志流`（双桩端到端：TOFU 两级指纹、隧道内 exec 行流完整）、`跳板代理_跳板不可达时报错带上下文`；GUI `服务器_跳板机字段_写入与清除`（定点写/删键不落空值）。全 workspace 173 用例绿、clippy 0。真机需人工过一遍：NAT 虚拟机配 jump_server 后 GUI/TUI 连接拉流、TOFU 首连记录两条、跳板停机时错误信息可读。
+
 ## 变更记录（v0.10.10，分屏：双栏同时 tail，§20 v0.5 路线扫尾）
 
 用户确认启动路线图最后一个远期项**分屏**（tab 部分早已落地）。设计原则是**控制改动面**——TUI 焦点栏复用既有全局字段、GUI 复用天然 per-tab 的 Tab 状态，分屏只是渲染层切分：
@@ -514,7 +525,7 @@ v0.9.0 落地后全文档审计，修 10 处正文漂移（v0.5~v0.9 期间的�
 |------|------|------|
 | 语言 | Rust (edition 2021) | 性能、单二进制分发、无 GC 停顿 |
 | 异步 | tokio (full) | russh 依赖 |
-| SSH | russh 0.44 + russh-keys | 纯 Rust SSH，不依赖 plink/PuTTY |
+| SSH | russh 0.67.1（[v0.11] 0.44 升级；ring 后端，keys 经 russh::keys 重导出） | 纯 Rust SSH，不依赖 plink/PuTTY |
 | TUI | ratatui 0.26 | 活跃维护、widget 丰富 |
 | 终端事件 | crossterm | ratatui 推荐后端，跨平台 |
 | 序列化 | serde + toml | 配置人写友好 |
@@ -1364,6 +1375,21 @@ host = "192.168.1.101"
 port = 22
 user = "deploy"
 auth = { type = "password", password = "change-me" }   # [v0.3 P1#5] 具名字段
+
+[[servers]]
+name = "kvm-host"               # [v0.11 JumpProxy] KVM 宿主机（可直连）
+host = "192.168.1.100"
+port = 22
+user = "root"
+auth = { type = "key", path = "~/.ssh/id_ed25519" }
+
+[[servers]]
+name = "vm1"                    # NAT 模式 KVM 虚拟机（192.168.122.x 只有宿主机可达）
+host = "192.168.122.50"         # ← 虚拟机的内网地址
+port = 22
+user = "root"
+auth = { type = "password", password = "…" }
+jump_server = "kvm-host"        # [v0.11] 跳板 = 另一条 [[servers]] 的 name；缺省/直连场景不填
 
 [[sources]]
 name = "prod-api"
@@ -2267,7 +2293,7 @@ async fn eof_terminates_pump() {
 
 | 限制 | 影响 | 后续方案 |
 |------|------|---------|
-| russh channel 拆分 API 随小版本 | §7.2 可能微调 | 锁 russh 小版本；CI 跑 doc diff |
+| russh channel 拆分 API 随小版本 | §7.2 可能微调 | 锁 russh 小版本；CI 跑 doc diff（[v0.11] 0.44→0.67.1 迁移即此风险的一次兑现，升级点见变更记录） |
 | docker 非 tty 无颜色 | 级别色靠本地加 | 可选 `--tty` 或识别库自带色码 |
 | 日志轮转 | `tail -F` 多数 OK，极端 rename 需重盯 | 监听 inode 变化自动重开 |
 | 无持久化 | 关掉就没了 | **会话级导出 `.log` 已落地（`e` 键，v0.7）**；不做长期存储 |

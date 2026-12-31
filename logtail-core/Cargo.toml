@@ -7,10 +7,26 @@ description = "logtail 核心库：SSH 连接 / 日志源命令构造 / 行解�
 [dependencies]
 # 异步底座（russh 依赖）
 tokio = { version = "1", features = ["full"] }
-# SSH（§2 锁 0.44；keys 能力经 russh::keys 重导出，无需单独依赖 russh-keys）
-russh = "0.44"
-# russh 0.44 的 client/server Handler 是 async_trait，impl 侧需要同一宏
-async-trait = "0.1"
+# SSH（[v0.11] 0.44 → 0.67.1：AFIT Handler、connect_stream、TOFU 语义对齐 0.67.1；
+# keys 能力经 russh::keys 重导出，无需单独依赖 russh-keys。
+# 加密后端选 ring：0.66+ 默认 aws-lc-rs 在 Windows MSVC 下需要 NASM（构建环境没有）；
+# 算法 features 按 0.67 默认集等量重开（仅去掉后端项，功能面与 default 完全一致）
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "hash-sha1",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-encryption",
+    "key-mldsa",
+    "key-rsa",
+] }
 # 序列化
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,10 +42,12 @@ thiserror = "1"
 # 各平台特性各自生效；vendored 静态编 libdbus（Linux 构建不依赖系统 libdbus-dev）；
 # 无头机器无 Secret Service 时运行期报错，回退明文认证
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "vendored"] }
+# [v0.11] 测试桩 host key 生成（仅 test-util）：russh 0.67 自身依赖 rand 0.10，同版本复用零额外成本
+rand = { version = "0.10", optional = true }
 
 [features]
 # 测试设施（in-process sshd 桩，§17）：仅测试需要，常规构建不含
-test-util = []
+test-util = ["dep:rand"]
 
 # 集成测试依赖 test-util（in-process sshd）；裸 cargo test 跳过该 target，CI 用 --all-features 跑全量
 [[test]]

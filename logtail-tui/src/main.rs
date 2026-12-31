@@ -110,7 +110,10 @@ fn check_config(path: Option<&String>) -> Result<()> {
 /// [v0.10.9] keyring 子命令：把服务器密码写入/移出系统密钥环（§16.3），不进 TUI。
 /// 用法：`logtail-tui keyring set <服务器名>` / `logtail-tui keyring del <服务器名>`
 fn keyring_cmd(rest: &[String]) -> Result<()> {
-    match (rest.first().map(|s| s.as_str()), rest.get(1).map(|s| s.as_str())) {
+    match (
+        rest.first().map(|s| s.as_str()),
+        rest.get(1).map(|s| s.as_str()),
+    ) {
         (Some("set"), Some(name)) => keyring_set(name),
         (Some("del") | Some("delete"), Some(name)) => keyring_del(name),
         _ => {
@@ -131,7 +134,10 @@ fn keyring_set(name: &str) -> Result<()> {
         if known.is_empty() {
             anyhow::anyhow!("config.toml 里没有服务器 [{name}]（尚未配置任何 [[servers]]）")
         } else {
-            anyhow::anyhow!("config.toml 里没有服务器 [{name}]（现有: {}）", known.join(", "))
+            anyhow::anyhow!(
+                "config.toml 里没有服务器 [{name}]（现有: {}）",
+                known.join(", ")
+            )
         }
     })?;
     // 账户名与 resolved_auth 的解析规则一致：显式 account 优先，缺省 = 服务器名；
@@ -155,7 +161,10 @@ fn keyring_set(name: &str) -> Result<()> {
         anyhow::bail!("两次输入不一致，未写入");
     }
     logtail_core::config::keyring::set(&account, &pw1)?;
-    println!("✔ 已写入系统密钥环（服务 {} / 账户 {account}）", logtail_core::config::keyring::SERVICE);
+    println!(
+        "✔ 已写入系统密钥环（服务 {} / 账户 {account}）",
+        logtail_core::config::keyring::SERVICE
+    );
     println!("  现在可以把 config.toml 里该服务器的 auth 改为 {{ type = \"keyring\" }}");
     Ok(())
 }
@@ -166,9 +175,7 @@ fn keyring_del(name: &str) -> Result<()> {
         .ok()
         .and_then(|cfg| cfg.servers.into_iter().find(|s| s.name == name))
         .map(|srv| match srv.auth {
-            logtail_core::config::AuthCfg::Keyring { account } => {
-                account.unwrap_or(srv.name)
-            }
+            logtail_core::config::AuthCfg::Keyring { account } => account.unwrap_or(srv.name),
             _ => srv.name,
         })
         .unwrap_or_else(|| name.to_string());

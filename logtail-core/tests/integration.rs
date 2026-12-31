@@ -210,7 +210,8 @@ async fn 本地流_回放窗口随tail行数走() -> anyhow::Result<()> {
         .collect();
     std::fs::write(&path, body.join("\n") + "\n")?;
 
-    let (mut sess, _jh) = ActiveSession::spawn_local_file(path.to_string_lossy().into_owned(), 2500);
+    let (mut sess, _jh) =
+        ActiveSession::spawn_local_file(path.to_string_lossy().into_owned(), 2500);
 
     let mut got = Vec::new();
     for _ in 0..200 {
@@ -397,5 +398,91 @@ new-2
     );
     sess.shutdown();
     std::fs::remove_dir_all(&dir).ok();
+    Ok(())
+}
+
+/// [v0.11 JumpProxy] 端到端跳板链路：jump 桩（direct-tcpip 桥接）→ target 桩 → exec 拉日志流。
+/// 验证 connect_via 隧道对上层透明——TOFU/认证/exec/行流与直连完全一致；
+/// 跳板与目标是两个主机身份，known_hosts 各记一条指纹。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 跳板代理_经direct_tcpip隧道拉取日志流() -> anyhow::Result<()> {
+    use logtail_core::config::server::JumpTarget;
+    use logtail_core::ssh::client::connect_via_with;
+
+    let jump_port = spawn_sshd().await?;
+    let target_port = spawn_sshd().await?;
+    let kh = std::env::temp_dir().join(format!("logtail-kh-jump-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&kh);
+    let auth = AuthCfg::Password {
+        password: "pw".into(),
+    };
+    let jump = JumpTarget {
+        host: "127.0.0.1".into(),
+        port: jump_port,
+        user: "tester".into(),
+        auth: auth.clone(),
+    };
+
+    let (jump_handle, sess) =
+        connect_via_with(&jump, "127.0.0.1", target_port, "tester", &auth, &kh).await?;
+
+    // 两级主机各自 TOFU 记录（跳板 ≠ 目标，指纹分开存放）
+    let recorded = std::fs::read_to_string(&kh)?;
+    assert!(
+        recorded.contains(&format!("127.0.0.1:{jump_port}")),
+        "跳板指纹已记录: {recorded}"
+    );
+    assert!(
+        recorded.contains(&format!("127.0.0.1:{target_port}")),
+        "目标指纹已记录: {recorded}"
+    );
+
+    // 隧道内 exec：行流语义与直连一致
+    let ch = sess.channel_open_session().await?;
+    ch.exec(true, "echo hi".as_bytes()).await?;
+    let (got, ended) = collect_until_ended(LogStream::new(ch)).await?;
+    assert!(ended, "隧道内 exec 必须正常 EOF");
+    assert_eq!(got, vec!["hi", "second line"], "隧道内行流完整");
+
+    // 跳板句柄必须保活（ActiveSession 持有）；这里显式断开模拟 shutdown 路径
+    use logtail_core::ssh::Disconnect;
+    let _ = jump_handle
+        .disconnect(Disconnect::ByApplication, "", "english")
+        .await;
+    let _ = std::fs::remove_file(&kh);
+    Ok(())
+}
+
+/// [v0.11 JumpProxy] 跳板不可达（端口错）→ 带跳板上下文的明确报错，而非裸 TCP 错误
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 跳板代理_跳板不可达时报错带上下文() -> anyhow::Result<()> {
+    use logtail_core::config::server::JumpTarget;
+    use logtail_core::ssh::client::connect_via_with;
+
+    // 未监听的端口：连接立即被拒
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let dead_port = listener.local_addr()?.port();
+    drop(listener);
+
+    let kh = std::env::temp_dir().join(format!("logtail-kh-jumpbad-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&kh);
+    let auth = AuthCfg::Password {
+        password: "pw".into(),
+    };
+    let jump = JumpTarget {
+        host: "127.0.0.1".into(),
+        port: dead_port,
+        user: "tester".into(),
+        auth: auth.clone(),
+    };
+    let msg = match connect_via_with(&jump, "127.0.0.1", 22, "tester", &auth, &kh).await {
+        Ok(_) => anyhow::bail!("跳板不可达必须失败"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        msg.contains("跳板") && msg.contains(&dead_port.to_string()),
+        "报错应带跳板上下文: {msg}"
+    );
+    let _ = std::fs::remove_file(&kh);
     Ok(())
 }

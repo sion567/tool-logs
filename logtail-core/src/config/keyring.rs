@@ -81,8 +81,8 @@ mod test_store {
         }
         // 字节接口走密码转换（本工具只用字符串密码；空 secret 视作无条目）
         fn set_secret(&self, secret: &[u8]) -> Result<(), KError> {
-            let s = std::str::from_utf8(secret)
-                .map_err(|_| KError::BadEncoding(secret.to_vec()))?;
+            let s =
+                std::str::from_utf8(secret).map_err(|_| KError::BadEncoding(secret.to_vec()))?;
             self.set_password(s)
         }
         fn get_secret(&self) -> Result<Vec<u8>, KError> {
@@ -124,6 +124,9 @@ mod tests {
         delete("acct-a").unwrap();
         delete("acct-a").unwrap(); // 幂等
         let err = get("acct-a").unwrap_err().to_string();
-        assert!(err.contains("keyring set acct-a"), "缺条目报错带指引: {err}");
+        assert!(
+            err.contains("keyring set acct-a"),
+            "缺条目报错带指引: {err}"
+        );
     }
 }

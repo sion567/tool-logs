@@ -12,8 +12,8 @@ pub use filter::{
     active_filter_of, matches_filter, rebuild_view, rebuild_view_ctx, text_patterns, FilterMode,
     FilterState, LevelFilter, NO_FILTER,
 };
-pub use parser::{detect_level, detect_level_token, parse_line, parse_line_multi};
 use parser::strip_ts_prefix;
+pub use parser::{detect_level, detect_level_token, parse_line, parse_line_multi};
 
 use std::sync::Arc;
 
@@ -207,16 +207,22 @@ mod tests {
             b.push(l);
         }
         let v = sparkline_levels(&b, 5, 1);
-        assert_eq!(v[4], SparkBucket {
-            total: 3,
-            err: 2,
-            warn: 1,
-        });
-        assert_eq!(v[2], SparkBucket {
-            total: 2,
-            err: 0,
-            warn: 0,
-        });
+        assert_eq!(
+            v[4],
+            SparkBucket {
+                total: 3,
+                err: 2,
+                warn: 1,
+            }
+        );
+        assert_eq!(
+            v[2],
+            SparkBucket {
+                total: 2,
+                err: 0,
+                warn: 0,
+            }
+        );
         // sparkline 总数 = levels 的 total（两函数口径恒一致）
         assert_eq!(sparkline(&b, 5, 1), vec![0, 0, 2, 0, 3]);
     }

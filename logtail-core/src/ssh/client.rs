@@ -1,27 +1,35 @@
 //! 连接与认证（§7.1）
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
 use russh::client::{self, Handle};
+use russh::keys::PublicKeyOrCertificate;
 
-use crate::config::server::AuthCfg;
+use crate::config::server::{AuthCfg, JumpTarget};
 use crate::error::LogtailError;
 
 /// [v0.10 §16.5] 主机密钥 TOFU：check_server_key 只记录指纹，
-/// 接受/拒绝的判定在 connect_with 里与 known_hosts 比对后统一处理
+/// 接受/拒绝的判定在 connect_with 里与 known_hosts 比对后统一处理。
+/// [v0.11] russh 0.67：参数改为 PublicKeyOrCertificate——证书形态的主机密钥
+/// 不在我们 TOFU 范围（found 留空 → 上层报"未能取得主机密钥指纹"），只记普通公钥
 #[derive(Debug)]
 pub struct ClientHandler {
-    pub found: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    pub found: Arc<Mutex<Option<String>>>,
 }
 
-#[async_trait::async_trait]
+// [v0.11] russh 0.67 起 Handler 是原生 async fn in trait（AFIT），不再需要 async-trait 宏
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::key::PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        *self.found.lock().unwrap() = Some(server_public_key.fingerprint());
+        if let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key {
+            *self.found.lock().unwrap() =
+                Some(key.fingerprint(russh::keys::HashAlg::Sha256).to_string());
+        }
         Ok(true) // 判定延后：connect_with 比对 known_hosts
     }
 }
@@ -73,13 +81,12 @@ pub async fn connect_with(
     auth: &AuthCfg,
     known_hosts: &std::path::Path,
 ) -> Result<Handle<ClientHandler>> {
-    use std::sync::{Arc, Mutex};
     let ident = format!("{host}:{port}");
     let expected = read_known_host(known_hosts, &ident);
     let found = Arc::new(Mutex::new(None::<String>));
 
     let config = Arc::new(client::Config::default());
-    let mut handle = client::connect(
+    let handle = client::connect(
         config,
         (host, port),
         ClientHandler {
@@ -89,6 +96,104 @@ pub async fn connect_with(
     .await
     .map_err(|e| LogtailError::SshConnect(format!("{host}:{port}: {e}")))?;
 
+    tofu_and_auth(
+        handle,
+        host,
+        &ident,
+        user,
+        auth,
+        expected,
+        found,
+        known_hosts,
+    )
+    .await
+}
+
+/// [v0.11 JumpProxy] 经跳板连接（默认 known_hosts 路径）：
+/// 先认证跳板（TOFU 同样生效），再在其上开 direct-tcpip 隧道到目标，
+/// 目标 SSH 握手跑在隧道流上（connect_stream）——目标侧 TOFU/认证与直连完全一致。
+/// 返回 (跳板句柄, 目标句柄)：**跳板句柄必须保活**（丢进 ActiveSession），
+/// 丢弃即断 TCP → 隧道随之断开。
+pub async fn connect_via(
+    jump: &JumpTarget,
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &AuthCfg,
+) -> Result<(Handle<ClientHandler>, Handle<ClientHandler>)> {
+    connect_via_with(jump, host, port, user, auth, &known_hosts_path()).await
+}
+
+/// connect_via 的 known_hosts 可注入版本（集成测试用）
+pub async fn connect_via_with(
+    jump: &JumpTarget,
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &AuthCfg,
+    known_hosts: &std::path::Path,
+) -> Result<(Handle<ClientHandler>, Handle<ClientHandler>)> {
+    let jump_handle = connect_with(&jump.host, jump.port, &jump.user, &jump.auth, known_hosts)
+        .await
+        .map_err(|e| {
+            LogtailError::SshConnect(format!(
+                "跳板 {}@{}:{}: {e}",
+                jump.user, jump.host, jump.port
+            ))
+        })?;
+    let channel = jump_handle
+        .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+        .await
+        .map_err(|e| {
+            LogtailError::SshConnect(format!(
+                "经跳板 {}:{} 打开到 {host}:{port} 的隧道失败: {e}",
+                jump.host, jump.port
+            ))
+        })?;
+    // 隧道流：russh 直接以它为底层跑目标 SSH 协议，无需本地端口监听
+    let stream = channel.into_stream();
+
+    let ident = format!("{host}:{port}");
+    let expected = read_known_host(known_hosts, &ident);
+    let found = Arc::new(Mutex::new(None::<String>));
+    let config = Arc::new(client::Config::default());
+    let handle = client::connect_stream(
+        config,
+        stream,
+        ClientHandler {
+            found: found.clone(),
+        },
+    )
+    .await
+    .map_err(|e| LogtailError::SshConnect(format!("{host}:{port}（经跳板）: {e}")))?;
+    // TOFU/认证错误原样上抛（指纹不匹配等语义不因跳板而变，避免误标成"认证失败"）
+    let handle = tofu_and_auth(
+        handle,
+        host,
+        &ident,
+        user,
+        auth,
+        expected,
+        found,
+        known_hosts,
+    )
+    .await?;
+    Ok((jump_handle, handle))
+}
+
+/// TOFU 比对 + 认证（[v0.11] 从 connect_with 拆出的后半段，
+/// 供直连 connect_with 与跳板 connect_via 共用）
+#[allow(clippy::too_many_arguments)]
+async fn tofu_and_auth(
+    mut handle: Handle<ClientHandler>,
+    host: &str,
+    ident: &str,
+    user: &str,
+    auth: &AuthCfg,
+    expected: Option<String>,
+    found: Arc<Mutex<Option<String>>>,
+    known_hosts: &std::path::Path,
+) -> Result<Handle<ClientHandler>> {
     let fp = found
         .lock()
         .unwrap()
@@ -102,7 +207,7 @@ pub async fn connect_with(
             .into());
         }
         Some(_) => {}
-        None => append_known_host(known_hosts, &ident, &fp)?, // TOFU 首连记录
+        None => append_known_host(known_hosts, ident, &fp)?, // TOFU 首连记录
     }
     let ok = match auth {
         AuthCfg::Password { password } => handle
@@ -112,8 +217,15 @@ pub async fn connect_with(
         AuthCfg::Key { path, passphrase } => {
             let key = russh::keys::load_secret_key(expand_home(path), passphrase.as_deref())
                 .map_err(|e| LogtailError::AuthFailed(format!("加载私钥 {path} 失败: {e}")))?;
+            // [v0.11] russh 0.67：私钥需包 PrivateKeyWithHashAlg；RSA 哈希协商取服务器最优
+            let hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| LogtailError::AuthFailed(format!("{user}@{host}: {e}")))?
+                .flatten();
+            let key = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash);
             handle
-                .authenticate_publickey(user, Arc::new(key))
+                .authenticate_publickey(user, key)
                 .await
                 .map_err(|e| LogtailError::AuthFailed(format!("{user}@{host}: {e}")))?
         }
@@ -126,7 +238,8 @@ pub async fn connect_with(
             .into())
         }
     };
-    if !ok {
+    // [v0.11] russh 0.67：认证结果从 bool 改为 AuthResult 枚举
+    if !ok.success() {
         return Err(LogtailError::AuthFailed(format!("{user}@{host} 认证被拒绝")).into());
     }
     Ok(handle)

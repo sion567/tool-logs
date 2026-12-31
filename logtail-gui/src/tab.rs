@@ -12,7 +12,7 @@ use logtail_core::log::filter::{
     FilterMode, LevelFilter, NO_FILTER, matches_filter, rebuild_view_ctx,
 };
 use logtail_core::log::parser::parse_line_multi;
-use logtail_core::log::{LogLevel, LogBuffer, sparkline_levels};
+use logtail_core::log::{LogBuffer, LogLevel, sparkline_levels};
 use logtail_core::source::{ModeVariant, SourceType};
 
 /// 会话状态直接复用 TUI 的定义（标签也一致）
@@ -30,11 +30,15 @@ pub struct RemoteSpec {
 /// tab 的数据来源
 #[derive(Debug, Clone)]
 pub enum TabKind {
-    Local { path: String },
+    Local {
+        path: String,
+    },
     Remote(Box<RemoteSpec>),
     /// [v0.11.0] 合并时间线：多个源入同一缓冲，视图按时间戳稳定排序（barklog
     /// 多源混选心智）；成员会话见 Tab.parts
-    Merged { names: Vec<String> },
+    Merged {
+        names: Vec<String>,
+    },
 }
 
 impl TabKind {
@@ -911,8 +915,7 @@ impl Tab {
                 .enumerate()
                 .filter_map(|(i, &(no, _))| {
                     self.buffer.by_line_no(no).map(|l| {
-                        let frac =
-                            (Self::char_count(&l.raw) as f32 / ref_len).clamp(0.0, 1.0);
+                        let frac = (Self::char_count(&l.raw) as f32 / ref_len).clamp(0.0, 1.0);
                         (i, (frac * 255.0) as u8)
                     })
                 })
@@ -957,16 +960,12 @@ impl Tab {
     /// 1 万行点击/拖动级开销可忽略。命中即请求滚动定位并暂停跟随（显式导航，
     /// 同手动取消——拖动期间不被「钉在边缘自动恢复」打架）。
     pub fn locate_time(&mut self, ts: DateTime<Utc>) -> Option<u64> {
-        let hit = self
-            .view
-            .iter()
-            .copied()
-            .find(|&no| {
-                self.buffer
-                    .by_line_no(no)
-                    .and_then(|l| l.timestamp)
-                    .is_some_and(|t| t >= ts)
-            });
+        let hit = self.view.iter().copied().find(|&no| {
+            self.buffer
+                .by_line_no(no)
+                .and_then(|l| l.timestamp)
+                .is_some_and(|t| t >= ts)
+        });
         if let Some(no) = hit {
             self.scroll_to_line = Some(no);
             self.pending_top_rows = 0;
@@ -1194,7 +1193,11 @@ mod tests {
         t.ingest(vec!["ERROR hit three".into()]);
         t.ensure_view(false, false);
         assert_eq!(t.hit_count, 3, "新行命中计入");
-        assert_eq!(t.view.last(), Some(&6), "新命中行的后上下文（无更多行时止于窗口尾）");
+        assert_eq!(
+            t.view.last(),
+            Some(&6),
+            "新命中行的后上下文（无更多行时止于窗口尾）"
+        );
         assert!(t.view.contains(&4), "新命中行的前上下文包含旧行");
         // 清屏后 view_dirty 强制重建，命中数归位
         t.clear();
@@ -1301,15 +1304,22 @@ mod tests {
         assert_eq!(t.buffer.by_line_no(2).unwrap().source.as_ref(), "svc-a");
         assert_eq!(t.buffer.by_line_no(3).unwrap().source.as_ref(), "svc-b");
         // 无 ts 行晚到、本源游标已被 10:03 推进 → 继承本源最近带 ts 行（10:03）
-        t.ingest_with(vec!["at stack of a-third".into()], SourceType::LocalFile, &a);
+        t.ingest_with(
+            vec!["at stack of a-third".into()],
+            SourceType::LocalFile,
+            &a,
+        );
         t.ensure_view(false, false);
         let raws2: Vec<&str> = t
             .view
             .iter()
             .map(|no| t.buffer.by_line_no(*no).unwrap().raw.as_str())
             .collect();
-        assert_eq!(raws2.last().copied(), Some("at stack of a-third"),
-            "晚到堆栈行键=本源最近带 ts 行 10:03（同键 stable 保到达序，排 a-third 后）");
+        assert_eq!(
+            raws2.last().copied(),
+            Some("at stack of a-third"),
+            "晚到堆栈行键=本源最近带 ts 行 10:03（同键 stable 保到达序，排 a-third 后）"
+        );
         // merged 新行到达走全量重建（强制重排）
         t.ingest_with(
             vec!["2026-11-07 10:04:00 INFO b-fourth".into()],
@@ -1319,7 +1329,10 @@ mod tests {
         t.ensure_view(false, false);
         assert_eq!(t.view.len(), 6);
         let last = t.buffer.by_line_no(*t.view.last().unwrap()).unwrap();
-        assert_eq!(last.raw, "2026-11-07 10:04:00 INFO b-fourth", "时间最新在末尾");
+        assert_eq!(
+            last.raw, "2026-11-07 10:04:00 INFO b-fourth",
+            "时间最新在末尾"
+        );
         // 成员源收尾语义（state 收敛在 pump_events 路由：首行 Connecting→Streaming、
         // Ended 分支全员 ended→Ended，不经 tab 方法，此处只验字段）
         t.parts[0].ended = true;
@@ -1439,7 +1452,13 @@ mod tests {
     #[test]
     fn 离散多选_Ctrl单击并集复制() {
         let mut t = tab();
-        t.ingest(vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]);
+        t.ingest(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+        ]);
         // 无锚点直接 Ctrl+单击两行（不设 selected）
         t.toggle_extra(1);
         t.toggle_extra(3);
@@ -1490,11 +1509,22 @@ mod tests {
         let t = tab();
         assert_eq!(t.title, "demo.log");
         // [v0.13.0] 导出推荐名：本地取文件名主干（不含路径），时间戳拼接
-        assert!(t.export_file_name().starts_with("demo-"), "{}", t.export_file_name());
+        assert!(
+            t.export_file_name().starts_with("demo-"),
+            "{}",
+            t.export_file_name()
+        );
         assert!(t.export_file_name().ends_with(".log"));
-        assert!(!t.export_file_name().contains('/') && !t.export_file_name().contains(':'),
-            "文件名不含路径分隔符/盘符: {}", t.export_file_name());
-        assert_eq!(t.export_default_dir().as_deref(), Some("C:/logs"), "本地默认导出到源文件同目录");
+        assert!(
+            !t.export_file_name().contains('/') && !t.export_file_name().contains(':'),
+            "文件名不含路径分隔符/盘符: {}",
+            t.export_file_name()
+        );
+        assert_eq!(
+            t.export_default_dir().as_deref(),
+            Some("C:/logs"),
+            "本地默认导出到源文件同目录"
+        );
         let r = Tab::new_remote(
             2,
             &logtail_core::config::SourceConfig {
@@ -1518,6 +1548,7 @@ mod tests {
                 },
                 sudo: false,
                 sudo_password: None,
+                jump_server: None,
             },
             10,
         );
@@ -1525,8 +1556,16 @@ mod tests {
         assert!(matches!(r.kind, TabKind::Remote(_)));
         assert_eq!(r.src_type, SourceType::Docker, "docker 源拆 JSON 包壳");
         // [v0.13.0] 远程/合并推荐名：源名拼接、非法字符清洗、合并超长截断
-        assert!(r.export_file_name().starts_with("prod-api-"), "{}", r.export_file_name());
-        assert_eq!(r.export_default_dir(), None, "远程 tab 无源目录（对话框用上次导出目录兜底）");
+        assert!(
+            r.export_file_name().starts_with("prod-api-"),
+            "{}",
+            r.export_file_name()
+        );
+        assert_eq!(
+            r.export_default_dir(),
+            None,
+            "远程 tab 无源目录（对话框用上次导出目录兜底）"
+        );
         let m = Tab::new_merged(
             3,
             vec![
@@ -1546,7 +1585,8 @@ mod tests {
             10,
         );
         assert!(
-            m.export_file_name().starts_with("merged-svc-a_b+svc-very-long-na-"),
+            m.export_file_name()
+                .starts_with("merged-svc-a_b+svc-very-long-na-"),
             "非法字符清洗 + 截断: {}",
             m.export_file_name()
         );
@@ -1579,6 +1619,7 @@ mod tests {
                 },
                 sudo: false,
                 sudo_password: None,
+                jump_server: None,
             },
             10,
         );
@@ -1600,7 +1641,10 @@ mod tests {
             "子行继承时间戳"
         );
         assert_eq!(t.buffer.by_line_no(1).unwrap().level, LogLevel::Error);
-        assert_eq!(t.buffer.by_line_no(1).unwrap().source.as_ref(), t.title.as_str());
+        assert_eq!(
+            t.buffer.by_line_no(1).unwrap().source.as_ref(),
+            t.title.as_str()
+        );
         assert_eq!(t.ingest(vec!["plain".into()]), 1, "单行批不受影响");
         assert_eq!(t.buffer.len(), 3);
         // 清屏连详情条一并关
@@ -1615,7 +1659,11 @@ mod tests {
         t.ingest(vec!["a".into(), "b".into(), "c".into(), "d".into()]);
         t.ensure_view(false, false);
         // 无视图边界：末尾起点向上移（无选中 = 从末行起）
-        assert_eq!(t.move_selection(-1), Some(2), "无选中从末行起，-1 到倒数第二行");
+        assert_eq!(
+            t.move_selection(-1),
+            Some(2),
+            "无选中从末行起，-1 到倒数第二行"
+        );
         assert_eq!(t.move_selection(-1), Some(1));
         assert_eq!(t.selected, Some(1));
         // 详情条与滚动请求跟随
@@ -1749,7 +1797,10 @@ mod tests {
             "2026-11-07 10:06:40 INFO e".into(),
         ]);
         t.refresh_spark(20);
-        assert!(t.spark_bucket_secs > 1, "跨度 400s > 20 桶 → 桶宽自适应放大");
+        assert!(
+            t.spark_bucket_secs > 1,
+            "跨度 400s > 20 桶 → 桶宽自适应放大"
+        );
         assert_eq!(t.spark.iter().sum::<u64>(), 5, "整段历史都落进桶里");
         assert!(t.spark[0] >= 1, "最旧行落在桶 0");
         assert_eq!(t.spark_err.iter().sum::<u64>(), 1, "分级桶随自适应桶宽同步");
@@ -1845,7 +1896,13 @@ mod tests {
     #[test]
     fn 复制上下文块_拼接与淘汰跳过() {
         let mut t = tab();
-        t.ingest(vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]);
+        t.ingest(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+        ]);
         // 中心 ±1：b c d（line_no 1..3）
         assert_eq!(t.context_text(2, 1).as_deref(), Some("b\nc\nd"));
         // 中心在头部：不越界
@@ -1901,7 +1958,11 @@ mod tests {
         t.ensure_view(false, false);
         assert_view_matches_full_rebuild(&t, false, &NO_FILTER);
         assert_eq!(t.buffer.len(), 5, "爆量批后窗口满载");
-        assert_eq!(t.view.first(), Some(&6), "已淘汰行不再在视图头部（窗口存 l6..l10）");
+        assert_eq!(
+            t.view.first(),
+            Some(&6),
+            "已淘汰行不再在视图头部（窗口存 l6..l10）"
+        );
         t.ingest(vec!["l11".into()]);
         t.ensure_view(false, false);
         assert_view_matches_full_rebuild(&t, false, &NO_FILTER);
@@ -1985,7 +2046,10 @@ mod tests {
         assert!(t.follow && t.jump_to_end && !t.follow_manual_off);
         // 自动暂停（滚离边缘）→ 滚回边缘自动恢复
         assert_eq!(t.follow_tick(false, 100.0), Some(false));
-        assert!(!t.follow && !t.follow_manual_off, "滚离属自动暂停，manual_off 清零");
+        assert!(
+            !t.follow && !t.follow_manual_off,
+            "滚离属自动暂停，manual_off 清零"
+        );
         assert_eq!(t.follow_tick(true, 100.0), Some(true));
         assert!(t.follow);
         // 内容不满一屏（max_off=0）不触发恢复
@@ -2003,7 +2067,11 @@ mod tests {
             "plain no ts".into(), // 无时间戳行：不参与定位
         ]);
         t.ensure_view(false, false);
-        let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let ts = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
         let base = ts("2026-11-07T10:00:00Z");
         // 目标落两行之间 → 命中后一行
         assert_eq!(t.locate_time(base + chrono::Duration::seconds(4)), Some(1));

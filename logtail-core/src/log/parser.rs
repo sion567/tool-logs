@@ -109,8 +109,8 @@ pub fn parse_line(raw: String, src_type: SourceType) -> LogLine {
         line.raw = strip_docker_ts_prefix(&line.raw).to_string();
     }
     line.refresh_body(); // [v0.10.8] body 不再存副本，记 raw 内后缀区间
-    // [v0.11.0] 显式 token 优先：级别字段是记录的权威级别，正文关键词只是兜底
-    // （`[DEBUG] 消息里提到 error` 应按 DEBUG 过滤，不该被关键词顶成 ERROR）
+                         // [v0.11.0] 显式 token 优先：级别字段是记录的权威级别，正文关键词只是兜底
+                         // （`[DEBUG] 消息里提到 error` 应按 DEBUG 过滤，不该被关键词顶成 ERROR）
     line.level_explicit = detect_level_token(&line.raw).is_some();
     line.level = detect_level_token(&line.raw).unwrap_or_else(|| detect_level(&line.raw));
     line.trace_id = extract_trace_id(&line.raw); // §19：简单正则，来源级映射留配置化
@@ -135,7 +135,7 @@ pub fn parse_line_multi(raw: String, src_type: SourceType) -> Vec<LogLine> {
                 ..Default::default()
             };
             l.refresh_body(); // [v0.10.8] raw 已定稿，按后缀区间记 body
-            // [v0.11.0] 显式 token 优先（同 parse_line）
+                              // [v0.11.0] 显式 token 优先（同 parse_line）
             l.level_explicit = detect_level_token(s).is_some();
             l.level = detect_level_token(s).unwrap_or_else(|| detect_level(s));
             l.timestamp = head.timestamp.or_else(|| extract_timestamp(s));
@@ -273,26 +273,43 @@ mod tests {
             detect_level_token(r#"{"level":"error","msg":"boom"}"#),
             Some(LogLevel::Error)
         );
-        assert_eq!(detect_level_token("ts=2026-01-05 level=warn msg=x"), Some(LogLevel::Warn));
+        assert_eq!(
+            detect_level_token("ts=2026-01-05 level=warn msg=x"),
+            Some(LogLevel::Warn)
+        );
         // 括号式（行内任意位置，时间戳后也算）
         assert_eq!(
             detect_level_token("2026-11-07 10:00:01 [ERROR] c.i.Main: boom"),
             Some(LogLevel::Error)
         );
-        assert_eq!(detect_level_token(" INFO [thread] ok"), Some(LogLevel::Info));
+        assert_eq!(
+            detect_level_token(" INFO [thread] ok"),
+            Some(LogLevel::Info)
+        );
         // 行首裸词（%-5level 列；时间戳前缀剥掉后行首）
-        assert_eq!(detect_level_token("ERROR connection refused"), Some(LogLevel::Error));
+        assert_eq!(
+            detect_level_token("ERROR connection refused"),
+            Some(LogLevel::Error)
+        );
         assert_eq!(
             detect_level_token("2026-11-07 10:00:01.123 WARN deprecation"),
             Some(LogLevel::Warn)
         );
         // 类名误染免疫：ErrorReportValve 的 ErrorR 无词边界；TraceFilter 不在行首
-        assert_eq!(detect_level_token("at org.apache.catalina.valves.ErrorReportValve.invoke(X.java:83)"), None);
+        assert_eq!(
+            detect_level_token("at org.apache.catalina.valves.ErrorReportValve.invoke(X.java:83)"),
+            None
+        );
         assert_eq!(detect_level_token("at cn.iocoder.yudao.framework.tracer.core.filter.TraceFilter.doFilterInternal(T.java:45)"), None);
         // 词边界不误伤行首复数：Errors ≠ ERROR
         assert_eq!(detect_level_token("Errors occurred in 3 jobs"), None);
         // 无标记 → None
-        assert_eq!(detect_level_token("at org.springframework.web.filter.OncePerRequestFilter.doFilter(X.java:116)"), None);
+        assert_eq!(
+            detect_level_token(
+                "at org.springframework.web.filter.OncePerRequestFilter.doFilter(X.java:116)"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -302,8 +319,15 @@ mod tests {
         assert_eq!(l.level, LogLevel::Debug, "token 覆盖关键词");
         assert!(l.level_explicit);
         // 无 token：正文推断，level 不变但标记 false（渲染降灰用）
-        let l = parse_line("at org.apache.catalina.valves.ErrorReportValve.invoke(X:83)".into(), SourceType::LocalFile);
-        assert_eq!(l.level, LogLevel::Error, "关键词兜底语义不变（ERROR+ 过滤仍可见）");
+        let l = parse_line(
+            "at org.apache.catalina.valves.ErrorReportValve.invoke(X:83)".into(),
+            SourceType::LocalFile,
+        );
+        assert_eq!(
+            l.level,
+            LogLevel::Error,
+            "关键词兜底语义不变（ERROR+ 过滤仍可见）"
+        );
         assert!(!l.level_explicit, "推断级不染色");
         // 多行记录子行同样走 token 覆盖
         let lines = parse_line_multi(
@@ -345,7 +369,8 @@ mod tests {
             "引擎前缀剥掉，应用自己的时间戳保留"
         );
         assert_eq!(
-            line.body(), "[scheduled-task-1] [] DEBUG c.i.y.SzcqTaskMapper.selectList - <==      Total: 0",
+            line.body(),
+            "[scheduled-task-1] [] DEBUG c.i.y.SzcqTaskMapper.selectList - <==      Total: 0",
             "折叠键剥应用时间戳（时间戳每行不同，进键会破坏折叠）"
         );
         let ts = line.timestamp.expect("引擎前缀时间");
@@ -370,7 +395,10 @@ mod tests {
         // 时不能被误剥
         let raw = r#"{"log":"2026-01-05T14:02:04.123+08:00 db error: connection refused\n","stream":"stderr","time":"2026-01-05T06:02:04.123Z"}"#;
         let line = parse_line(raw.into(), SourceType::Docker);
-        assert_eq!(line.raw, "2026-01-05T14:02:04.123+08:00 db error: connection refused");
+        assert_eq!(
+            line.raw,
+            "2026-01-05T14:02:04.123+08:00 db error: connection refused"
+        );
     }
 
     #[test]

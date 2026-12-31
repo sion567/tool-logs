@@ -21,9 +21,8 @@ ratatui = "0.26"
 crossterm = "0.27"
 # 剪贴板（Day6 详情 `c`）
 arboard = "3"
-# 异步底座（russh 依赖 + Disconnect 断开语义）
+# 异步底座（[v0.11] russh 依赖收敛到 core，Disconnect 经 logtail_core::ssh::Disconnect 取用）
 tokio = { version = "1", features = ["full"] }
-russh = "0.44"
 # 序列化（--check-config 直读 TOML）
 toml = "0.8"
 # 正则 / 时间

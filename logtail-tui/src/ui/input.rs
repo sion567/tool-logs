@@ -684,6 +684,7 @@ mod tests {
             },
             sudo: false,
             sudo_password: None,
+            jump_server: None,
         });
         cfg.sources.push(SourceConfig {
             name: "prod-api".into(),
@@ -1018,7 +1019,10 @@ mod tests {
 
         handle_normal_key(key('o'), &mut st);
         assert!(st.ui.reverse, "o 开启倒序");
-        assert!(st.following && st.viewport.scroll_y == 0, "切倒序后跟随最新端");
+        assert!(
+            st.following && st.viewport.scroll_y == 0,
+            "切倒序后跟随最新端"
+        );
 
         // 倒序 Down = 视觉向下 = 更旧：无选中从最新端起 → L28
         handle_normal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st);
@@ -1032,7 +1036,10 @@ mod tests {
         // 再按 o 回正序：Down 恢复"更新"方向（L29 已是末行，钳在末行）
         handle_normal_key(key('o'), &mut st);
         assert!(!st.ui.reverse, "o 关闭倒序");
-        assert!(st.following && st.viewport.scroll_y == 0, "切回正序同样复位跟随");
+        assert!(
+            st.following && st.viewport.scroll_y == 0,
+            "切回正序同样复位跟随"
+        );
         handle_normal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st);
         assert_eq!(st.selected_line_no, Some(29));
     }

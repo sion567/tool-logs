@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use logtail_core::config::ServerConfig;
+use logtail_core::config::{JumpTarget, ServerConfig};
 use logtail_core::source::{LogSource, ModeVariant};
 use logtail_core::ssh::StreamEvent;
 use logtail_core::ssh::session::ActiveSession;
@@ -24,6 +24,9 @@ use crate::remote;
 pub struct RemoteConnect {
     pub id: u64,
     pub server: ServerConfig,
+    /// [v0.11 JumpProxy] 已解析的跳板（GUI 构造命令时经 resolved_jump 解析好，
+    /// 含 Keyring → Password；None = 直连）
+    pub jump: Option<JumpTarget>,
     pub source: LogSource,
     pub mode: ModeVariant,
     /// [v0.2.0] 远端预过滤 pattern（Some = 命令尾接 `| grep -E --line-buffered`）
@@ -134,6 +137,7 @@ fn handle_cmd(
             // 写在这里的参数位置会在无 reactor 的泵线程上创建 timer → panic（v0.1.0 实测）
             match rt.block_on(remote::connect_session_timed(
                 &rc.server,
+                rc.jump.as_ref(),
                 &rc.source,
                 &rc.mode,
                 rc.prefilter.as_deref(),
@@ -277,7 +281,9 @@ mod tests {
                     },
                     sudo: false,
                     sudo_password: None,
+                    jump_server: None,
                 },
+                jump: None,
                 source: LogSource::File {
                     path: "/x.log".into(),
                     tail: 10,

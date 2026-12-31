@@ -96,9 +96,10 @@ fn install_cjk_fonts(ctx: &Context) -> bool {
         // Consolas：Windows 自带等宽，插入 Monospace 首位（ASCII 走 Consolas，
         // 中文继续回退 cjk）；粗体变体单独注册成命名 family 供规则加粗用
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/consola.ttf") {
-            fonts
-                .font_data
-                .insert("consolas".into(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "consolas".into(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
             fonts
                 .families
                 .entry(FontFamily::Monospace)
@@ -109,9 +110,10 @@ fn install_cjk_fonts(ctx: &Context) -> bool {
         let bold = fonts.families.entry(bold_family).or_default();
         bold.push("cjk".into());
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/consolab.ttf") {
-            fonts
-                .font_data
-                .insert("consolas-bold".into(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "consolas-bold".into(),
+                std::sync::Arc::new(FontData::from_owned(bytes)),
+            );
             bold.insert(0, "consolas-bold".into());
         }
         ctx.set_fonts(fonts);

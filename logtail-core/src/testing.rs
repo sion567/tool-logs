@@ -11,9 +11,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::key::KeyPair;
-use russh::server::{Auth, Handler, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec};
+// [v0.11] russh 0.67：KeyPair 更名 PrivateKey；server Handler 为原生 AFIT trait
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
+use russh::{Channel, ChannelId};
 
 use crate::config::server::AuthCfg;
 use crate::ssh::{connect, LogStream, StreamEvent};
@@ -34,7 +35,6 @@ impl TestServer {
     }
 }
 
-#[async_trait::async_trait]
 impl Handler for TestServer {
     type Error = russh::Error;
 
@@ -42,12 +42,43 @@ impl Handler for TestServer {
         Ok(Auth::Accept)
     }
 
+    // [v0.11] russh 0.67：channel open 改为 reply 句柄显式 accept（丢弃 = 拒绝）
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    // [v0.11 JumpProxy] direct-tcpip：接受并桥接到真实 TCP——模拟 sshd 的本地转发语义，
+    // 供跳板链路集成测试（client connect_via → 本桩 → 目标桩）
+    #[allow(clippy::too_many_arguments)]
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        let target = (host_to_connect.to_string(), port_to_connect);
+        tokio::spawn(async move {
+            // 目标不可达：静默退出（客户端表现为通道 EOF）
+            let Ok(mut tcp) =
+                tokio::net::TcpStream::connect((target.0.as_str(), target.1 as u16)).await
+            else {
+                return;
+            };
+            let mut ch = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut ch, &mut tcp).await;
+        });
+        Ok(())
     }
 
     // [v0.8.1] sudo -S 握手：stdin 数据 = 密码行，比对后回数据
@@ -67,9 +98,10 @@ impl Handler for TestServer {
 "
                 .to_string();
             }
-            session.data(channel, CryptoVec::from_slice(payload.as_bytes()));
-            session.eof(channel);
-            session.close(channel);
+            // [v0.11] russh 0.67：Session::data/eof/close 返回 Result；桩内发送失败无从恢复，忽略
+            let _ = session.data(channel, payload.into_bytes());
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
             self.await_pw = None;
         }
         Ok(())
@@ -88,29 +120,17 @@ impl Handler for TestServer {
                 self.await_pw = Some(channel);
             } else {
                 // 未启用 sudo 模拟：模拟 NOPASSWD 缺失——直接回错误
-                session.data(
-                    channel,
-                    CryptoVec::from_slice(
-                        b"sudo: a password is required
-",
-                    ),
-                );
-                session.eof(channel);
-                session.close(channel);
+                let _ = session.data(channel, b"sudo: a password is required\n".to_vec());
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
             }
             return Ok(());
         }
         // [v0.8.1] sudo -n：模拟"未配 NOPASSWD"——报错进日志流（本桩语义固定）
         if cmd.contains("sudo -n") {
-            session.data(
-                channel,
-                CryptoVec::from_slice(
-                    b"sudo: a password is required
-",
-                ),
-            );
-            session.eof(channel);
-            session.close(channel);
+            let _ = session.data(channel, b"sudo: a password is required\n".to_vec());
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
             return Ok(());
         }
         // [v0.6] 模拟服务端 grep：命令带 `| grep -E --line-buffered '<pat>'` 时，
@@ -148,14 +168,14 @@ impl Handler for TestServer {
             // 500 行分 20 包发（高吞吐路径）
             for chunk in payload.chunks(25) {
                 let buf = format!("{}\n", chunk.join("\n"));
-                session.data(channel, CryptoVec::from_slice(buf.as_bytes()));
+                let _ = session.data(channel, buf.into_bytes());
             }
         } else if !payload.is_empty() {
             let buf = format!("{}\n", payload.join("\n"));
-            session.data(channel, CryptoVec::from_slice(buf.as_bytes()));
+            let _ = session.data(channel, buf.into_bytes());
         }
-        session.eof(channel);
-        session.close(channel);
+        let _ = session.eof(channel);
+        let _ = session.close(channel);
         Ok(())
     }
 }
@@ -165,11 +185,13 @@ pub async fn spawn_sshd() -> anyhow::Result<u16> {
 }
 
 pub async fn spawn_sshd_sudo(sudo_pw: Option<String>) -> anyhow::Result<u16> {
-    let host_key = KeyPair::generate_ed25519().expect("生成 host key");
-    let config = Arc::new(russh::server::Config {
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    // [v0.11] russh 0.67：KeyPair::generate_ed25519 → PrivateKey::random（rand 0.10）
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("生成 host key");
+    // [v0.11] russh 0.67：server::Config 标记 #[non_exhaustive]，外部不能再走结构体字面量
+    //（连 ..Default::default() 都不行），改为 default 后改字段
+    let mut config = russh::server::Config::default();
+    config.keys = vec![host_key];
+    let config = Arc::new(config);
 
     // 必须用 tokio listener：std 的阻塞 accept 会堵死 runtime worker，
     // run_stream 任务被饿死 → 客户端永远等不到 server SSH ID

@@ -9,7 +9,6 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use russh::Disconnect;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::ui::input::{handle_filter_key, handle_normal_key};
@@ -20,6 +19,7 @@ use logtail_core::log::{export_session, LevelFilter, LogBuffer};
 use logtail_core::source::{with_sudo, ModeVariant, Preset, SourceType};
 use logtail_core::ssh::session::ActiveSession;
 use logtail_core::ssh::stream::StreamEvent;
+use logtail_core::ssh::Disconnect;
 
 /// 源的逻辑 ID = config 里的 source.name（如 "prod-api"）。（§9 [v0.4 P2#6]）
 pub type SourceId = String;
@@ -206,8 +206,13 @@ impl AppState {
         // remember_last_source（§8）：恢复模式 + 自动连接目标
         let mut autostart = None;
         let mut mode = ModeVariant::default();
-        let (mut st_ui_sidebar, mut st_ui_sparkline, mut st_ui_hints, mut st_ui_dedupe, mut st_ui_reverse) =
-            (None, None, None, None, None);
+        let (
+            mut st_ui_sidebar,
+            mut st_ui_sparkline,
+            mut st_ui_hints,
+            mut st_ui_dedupe,
+            mut st_ui_reverse,
+        ) = (None, None, None, None, None);
         if config.general.remember_last_source {
             if let Some(state) = load_state() {
                 if let Some(sid) = state.last_source.clone() {
@@ -643,6 +648,10 @@ pub async fn main_loop(
                 if let Some(h) = s.handle {
                     let _ = h.disconnect(Disconnect::ByApplication, "", "english").await;
                 }
+                // [v0.11 JumpProxy] 跳板连接一并断开
+                if let Some(j) = s.jump_handle {
+                    let _ = j.disconnect(Disconnect::ByApplication, "", "english").await;
+                }
             }
         }
 
@@ -884,6 +893,16 @@ async fn connect_source(st: &mut AppState, sid: &str) {
         st.status_msg = format!("源 {sid} 引用的服务器 \"{}\" 不存在", sc.server);
         return;
     };
+    // [v0.11 JumpProxy] 跳板解析（缺名/自引用在此报错，不进 Connecting 态）
+    let jump = match srv.resolved_jump(&st.config.servers) {
+        Ok(j) => j,
+        Err(e) => {
+            st.session_states
+                .insert(sid.to_string(), SessionState::Failed);
+            st.status_msg = format!("跳板配置有误: {e}");
+            return;
+        }
+    };
 
     st.session_states
         .insert(sid.to_string(), SessionState::Connecting);
@@ -893,7 +912,7 @@ async fn connect_source(st: &mut AppState, sid: &str) {
     let mode = st.mode.clone();
     let prefilter = st.remote_prefilter.clone();
 
-    let fut = do_connect(&srv, &sc.source, &mode, prefilter.as_ref());
+    let fut = do_connect(&srv, jump.as_ref(), &sc.source, &mode, prefilter.as_ref());
     match tokio::time::timeout(Duration::from_secs(20), fut).await {
         Ok(Ok(sess)) => {
             st.connections.insert(sid.to_string(), sess);
@@ -939,6 +958,7 @@ fn switch_active(st: &mut AppState, sid: &str, msg: &str) {
 /// 建立 SSH 会话 + exec 命令 + 起泵（§四 Day5）
 async fn do_connect(
     srv: &logtail_core::config::ServerConfig,
+    jump: Option<&logtail_core::config::JumpTarget>,
     src: &logtail_core::source::LogSource,
     mode: &ModeVariant,
     prefilter: Option<&String>,
@@ -946,7 +966,19 @@ async fn do_connect(
     // [v0.10.9] Keyring 认证在此解析成 Password（§16.3）：密码只进 russh/命令，
     // 不进 TUI 状态；解析失败（缺条目等）走既有连接失败路径，可按 R 重试
     let auth = srv.resolved_auth()?;
-    let handle = logtail_core::ssh::connect(&srv.host, srv.port, &srv.user, &auth).await?;
+    // [v0.11 JumpProxy] 配了 jump_server 经跳板连（direct-tcpip 隧道），否则直连；
+    // exec 命令拼装与直连完全一致——隧道对上层透明
+    let (handle, jump_handle) = match jump {
+        Some(j) => {
+            let (jh, h) =
+                logtail_core::ssh::connect_via(j, &srv.host, srv.port, &srv.user, &auth).await?;
+            (h, Some(jh))
+        }
+        None => (
+            logtail_core::ssh::connect(&srv.host, srv.port, &srv.user, &auth).await?,
+            None,
+        ),
+    };
     let mut cmd = src.to_command(mode)?;
     // [v0.7.7/v0.8.1→v0.10.9] sudo 前缀（server 级开关）；密码解析收口到 core
     // resolved_sudo_password：显式 sudo_password 优先，否则复用登录密码（Keyring 同走密钥环）
@@ -975,7 +1007,8 @@ async fn do_connect(
         .await?;
         let _ = ch.eof().await;
     }
-    let (sess, _jh) = ActiveSession::spawn(handle, logtail_core::ssh::LogStream::new(ch));
+    let (sess, _jh) =
+        ActiveSession::spawn_with_jump(handle, jump_handle, logtail_core::ssh::LogStream::new(ch));
     Ok(sess)
 }
 
@@ -987,6 +1020,10 @@ async fn reconnect(st: &mut AppState, sid: &str) {
         let _ = s.stop_tx.send(());
         if let Some(h) = s.handle {
             let _ = h.disconnect(Disconnect::ByApplication, "", "english").await;
+        }
+        // [v0.11 JumpProxy] 跳板连接一并断开
+        if let Some(j) = s.jump_handle {
+            let _ = j.disconnect(Disconnect::ByApplication, "", "english").await;
         }
     }
     st.buffers.remove(sid);
@@ -1135,6 +1172,7 @@ mod tests {
             "b".into(),
             ActiveSession {
                 handle: None,
+                jump_handle: None,
                 stop_tx,
                 rx,
             },

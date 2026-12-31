@@ -275,7 +275,10 @@ mod tests {
         // 全缓冲路径：nos=None
         let p2 = dir.join("all.log");
         let n2 = export_raw(&b, None, &p2).unwrap();
-        assert_eq!(text, "l1\nl3\n", "原始行原样（无头部/级别/时间戳前缀）: {text}");
+        assert_eq!(
+            text, "l1\nl3\n",
+            "原始行原样（无头部/级别/时间戳前缀）: {text}"
+        );
         assert_eq!(n, 2, "淘汰行不计入返回行数");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "l1\nl2\nl3\n");
         assert_eq!(n2, 3);

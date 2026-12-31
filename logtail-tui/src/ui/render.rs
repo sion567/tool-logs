@@ -118,8 +118,20 @@ pub fn render(frame: &mut Frame, st: &mut AppState) {
             let focused_rows = pane_rows(focused_rect);
             // 焦点栏行数记给输入层（↑↓/PageUp 可见性计算基准）
             st.viewport.height = focused_rows.height;
-            draw_pane_header(frame, focused_rect, st.active_source.as_deref(), st.following, true);
-            draw_pane_header(frame, bg_rect, sp.bg.source.as_deref(), sp.bg.following, false);
+            draw_pane_header(
+                frame,
+                focused_rect,
+                st.active_source.as_deref(),
+                st.following,
+                true,
+            );
+            draw_pane_header(
+                frame,
+                bg_rect,
+                sp.bg.source.as_deref(),
+                sp.bg.following,
+                false,
+            );
             let bg_rows = pane_rows(bg_rect);
             if sp.bg.source.is_none() {
                 // 未连接占位：引导文案（连接永远进焦点栏——先 n 换焦点再连接）
@@ -167,7 +179,11 @@ fn draw_pane_header(
     focused: bool,
 ) {
     let name = source.unwrap_or("未连接");
-    let state = if following { "● 跟随" } else { "‖ 暂停" };
+    let state = if following {
+        "● 跟随"
+    } else {
+        "‖ 暂停"
+    };
     let mut style = if focused {
         Style::default().bg(Color::Blue).fg(Color::White)
     } else {
@@ -430,7 +446,10 @@ fn render_logs(frame: &mut Frame, area: ratatui::layout::Rect, st: &AppState, pa
                     let Some(prev) = buf.and_then(|b| b.by_line_no(slice[idx - 1 - group])) else {
                         break;
                     };
-                    if !line.body().is_empty() && prev.body() == line.body() && prev.level == line.level {
+                    if !line.body().is_empty()
+                        && prev.body() == line.body()
+                        && prev.level == line.level
+                    {
                         group += 1;
                     } else {
                         break;
@@ -458,7 +477,10 @@ fn render_logs(frame: &mut Frame, area: ratatui::layout::Rect, st: &AppState, pa
                     let Some(next) = buf.and_then(|b| b.by_line_no(slice[idx + group])) else {
                         break;
                     };
-                    if !line.body().is_empty() && next.body() == line.body() && next.level == line.level {
+                    if !line.body().is_empty()
+                        && next.body() == line.body()
+                        && next.level == line.level
+                    {
                         group += 1;
                     } else {
                         break;
@@ -466,7 +488,9 @@ fn render_logs(frame: &mut Frame, area: ratatui::layout::Rect, st: &AppState, pa
                 }
             }
             let count = group;
-            let selected = slice[idx..idx + count].iter().any(|&n| Some(n) == pane.selected);
+            let selected = slice[idx..idx + count]
+                .iter()
+                .any(|&n| Some(n) == pane.selected);
             idx += count;
             lines.push(log_row(line, count, selected, &fm, pane.scroll_x));
         }
@@ -529,10 +553,7 @@ fn log_row(
     let raw_view: String = if scroll_x > 0 {
         format!(
             "{}{suffix}",
-            line.raw
-                .chars()
-                .skip(scroll_x as usize)
-                .collect::<String>()
+            line.raw.chars().skip(scroll_x as usize).collect::<String>()
         )
     } else {
         format!("{}{suffix}", line.raw)
@@ -1221,7 +1242,10 @@ mod tests {
         assert!(all.contains("×4"), "倒序下折叠组仍 ×4: {all}");
         let pos_diff = all.find("different").unwrap();
         let pos_retry = all.find("retry attempt").unwrap();
-        assert!(pos_diff < pos_retry, "倒序：最新行 different 在 retry 组上方: {all}");
+        assert!(
+            pos_diff < pos_retry,
+            "倒序：最新行 different 在 retry 组上方: {all}"
+        );
     }
 
     #[test]
@@ -1327,6 +1351,7 @@ mod tests {
             },
             sudo: false,
             sudo_password: None,
+            jump_server: None,
         });
         st.config = cfg2;
         for (raw, ago) in [

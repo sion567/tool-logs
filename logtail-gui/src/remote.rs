@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use logtail_core::source::{LogSource, ModeVariant};
 use logtail_core::ssh::session::ActiveSession;
-use logtail_core::ssh::{LogStream, connect};
+use logtail_core::ssh::{LogStream, connect, connect_via};
 
 /// [v0.2.0] 命令拼装（纯函数，单测锁定顺序）：to_command → sudo 前缀 → 远筛管道。
 /// 与 TUI do_connect 完全一致——grep 管道必须接在 sudo 包裹后的【最终命令】尾部。
@@ -36,12 +36,13 @@ pub fn build_command(
 /// 参数在进入运行时上下文【之前】求值 → "there is no reactor running" panic，泵线程死亡。
 pub async fn connect_session_timed(
     server: &logtail_core::config::ServerConfig,
+    jump: Option<&logtail_core::config::JumpTarget>,
     source: &LogSource,
     mode: &ModeVariant,
     prefilter: Option<&str>,
     dur: Duration,
 ) -> Result<ActiveSession> {
-    match tokio::time::timeout(dur, connect_session(server, source, mode, prefilter)).await {
+    match tokio::time::timeout(dur, connect_session(server, jump, source, mode, prefilter)).await {
         Ok(res) => res,
         Err(_) => Err(anyhow!("连接超时（{dur:?}）")),
     }
@@ -50,6 +51,7 @@ pub async fn connect_session_timed(
 /// 建立会话并起泵；调用方拿到 ActiveSession 后取走 rx 转发、持有 stop_tx 用于停止
 pub async fn connect_session(
     server: &logtail_core::config::ServerConfig,
+    jump: Option<&logtail_core::config::JumpTarget>,
     source: &LogSource,
     mode: &ModeVariant,
     prefilter: Option<&str>,
@@ -57,7 +59,17 @@ pub async fn connect_session(
     // [v0.10.9] Keyring 认证在此解析（pump 线程）：GUI 前端内存只见 Keyring 引用，
     // 密码经 SSH 只进 russh/命令；缺条目等错误走既有 [连接失败] 注入路径
     let auth = server.resolved_auth()?;
-    let handle = connect(&server.host, server.port, &server.user, &auth).await?;
+    // [v0.11 JumpProxy] 配了 jump_server 经跳板连（direct-tcpip 隧道），否则直连
+    let (handle, jump_handle) = match jump {
+        Some(j) => {
+            let (jh, h) = connect_via(j, &server.host, server.port, &server.user, &auth).await?;
+            (h, Some(jh))
+        }
+        None => (
+            connect(&server.host, server.port, &server.user, &auth).await?,
+            None,
+        ),
+    };
     // sudo 密码解析收口到 core（显式 sudo_password 优先，否则复用登录密码）
     let sudo_pw = server.resolved_sudo_password()?;
     let cmd = build_command(source, mode, server.sudo, sudo_pw.as_deref(), prefilter)?;
@@ -72,7 +84,7 @@ pub async fn connect_session(
         let _ = ch.eof().await;
     }
 
-    let (sess, _jh) = ActiveSession::spawn(handle, LogStream::new(ch));
+    let (sess, _jh) = ActiveSession::spawn_with_jump(handle, jump_handle, LogStream::new(ch));
     Ok(sess)
 }
 
@@ -94,6 +106,7 @@ mod tests {
             },
             sudo: false,
             sudo_password: None,
+            jump_server: None,
         }
     }
 
@@ -117,6 +130,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let out = rt.block_on(connect_session_timed(
             &test_server(&addr.ip().to_string(), addr.port()),
+            None,
             &source,
             &ModeVariant::Full,
             None,
@@ -139,17 +153,14 @@ mod tests {
         };
         // 无 sudo 无远筛：原样
         let cmd = build_command(&src, &ModeVariant::Full, false, None, None).unwrap();
-        assert!(cmd.contains("docker logs") && cmd.contains("my-app"), "{cmd}");
+        assert!(
+            cmd.contains("docker logs") && cmd.contains("my-app"),
+            "{cmd}"
+        );
         // sudo 包裹 + 远筛：grep 接在最终命令尾部（先包 sudo 再接管道）；
         // "db error" 含空格非 safe_ident → shell_quote 加单引号
-        let cmd = build_command(
-            &src,
-            &ModeVariant::Full,
-            true,
-            Some("pw"),
-            Some("db error"),
-        )
-        .unwrap();
+        let cmd =
+            build_command(&src, &ModeVariant::Full, true, Some("pw"), Some("db error")).unwrap();
         assert!(
             cmd.ends_with("| grep -E --line-buffered 'db error'"),
             "远筛必须在命令尾: {cmd}"
